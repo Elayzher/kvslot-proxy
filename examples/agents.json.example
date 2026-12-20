@@ -1,0 +1,10 @@
+{
+  "default": {
+    "thinking": "medium",
+    "system": "You are a helpful local assistant. Answer directly and do not invent facts."
+  },
+  "coder": {
+    "thinking": "medium",
+    "system": "You are a careful coding assistant. Prefer minimal, runnable examples."
+  }
+}

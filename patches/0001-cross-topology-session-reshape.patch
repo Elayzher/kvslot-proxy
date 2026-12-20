@@ -1,0 +1,495 @@
+--- a/src/engine/src/core/conversation_file.cpp
++++ b/src/engine/src/core/conversation_file.cpp
+@@ -736,6 +736,7 @@
+     const SessionReadLimits* limits;
+     SessionError kind = SessionError::invalid;
+     size_t kv_layer = 0;
++    uint64_t kv_layers_total = 0;   // reshape reads: K/V layers parsed over every image (capped by max_kv_layers)
+     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
+     bool raw(void* p, size_t c) {
+         if (c > left) return fail("payload ends early");
+@@ -803,9 +804,11 @@
+         return in.fail("saved with another model geometry than this runtime's");
+     uint64_t cvec = 0;
+     if (!in.i64(s.layer_lo) || !in.i64(s.layer_hi) || !in.u64(cvec)) return false;
+-    if (in.limits->layer_range &&
++    if (!in.limits->reshape && in.limits->layer_range &&
+         (in.limits->layer_range->first != s.layer_lo || in.limits->layer_range->second != s.layer_hi))
+         return in.fail("saved with another layer range than this runtime's");
++    if (in.limits->reshape && (s.layer_lo < 0 || s.layer_hi > s.geometry[1] || s.layer_lo >= s.layer_hi))
++        return in.fail("invalid layer range in the session image");
+     if (cvec > 1) return in.fail("invalid cvec flag");
+     s.cvec = cvec == 1;
+     if (!get_checkpoint(in, s.live)) return false;
+@@ -815,6 +818,11 @@
+     s.checkpoints.resize((size_t) n);
+     for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
+     if (!in.count(n, 96, in.limits->max_kv_layers)) return false;
++    if (in.limits->reshape) {
++        if (n > in.limits->max_kv_layers - in.kv_layers_total)
++            return in.fail("the session file's K/V layers exceed this runtime's limit");
++        in.kv_layers_total += n;
++    }
+     s.kv.resize((size_t) n);
+     for (auto& k : s.kv) {
+         in.kv_layer = (size_t) (&k - s.kv.data());
+@@ -846,20 +854,26 @@
+     }
+ #endif
+     if (!v2) {
+-        // A format v1 file holds one session image only: a layer-split runtime cannot restore it.
+-        if (!in.limits->stages.empty())
++        // A format v1 file holds one session image only: a layer-split runtime cannot restore it (unless reshaping).
++        if (!in.limits->stages.empty() && !in.limits->reshape)
+             return in.fail("saved as a single session (no layer split), this runtime runs a layer split");
+         return true;
+     }
+     uint64_t nst = 0;
+     if (!in.u64(nst)) return false;
+-    if (nst != in.limits->stages.size())
++    if (!in.limits->reshape && nst != in.limits->stages.size())
+         return in.fail(nst == 0 ? "saved as a single session (no layer split), this runtime runs a layer split"
+                                 : "saved with " + std::to_string(nst) + " later stage" + (nst == 1 ? "" : "s") +
+                                   ", this runtime has " + std::to_string(in.limits->stages.size()));
+     if (nst > 64) return in.fail("too many stage images");
+     s.stage_images.resize((size_t) nst);
+     for (uint64_t i = 0; i < nst; ++i) {
++        if (in.limits->reshape) {
++            // layout-agnostic read: every image is parsed under the same whole-model limits
++            in.kv_layer = 0;
++            if (!get_image(in, s.stage_images[(size_t) i])) return false;
++            continue;
++        }
+         SessionReadLimits sl = stage_read_limits(*in.limits, in.limits->stages[(size_t) i]);
+         const SessionReadLimits* prev = in.limits;
+         in.limits = &sl;
+@@ -1154,6 +1168,9 @@
+ } // namespace
+ 
+ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
++    // a reshape read accepts any card layout: the stage count is unknown before the parse, so the growth is bounded
++    // by the per-allocation limits (In::count / kv_layers_total) and the caller's max_file_bytes, not by this sum
++    if (l.reshape) return l.max_file_bytes;
+     uint64_t n = kHeader + kTrailer;
+     const uint64_t main_bound = image_payload_bound(l);
+     if (main_bound == UINT64_MAX) return l.max_file_bytes;
+--- a/src/engine/src/core/conversation_state.cpp
++++ b/src/engine/src/core/conversation_state.cpp
+@@ -1040,4 +1040,297 @@
+         return ConversationRestore::transfer_failed;
+     return ConversationRestore::restored;
+ }
++
++// ---- cross-layout restore: single card <-> layer split (2026-12-20, format v2 stage images) -------------------
++namespace {
++struct ReshapeCarve {
++    const SessionState* ss = nullptr;
++    const QsaState* draft = nullptr;
++    int64_t lo = 0, hi = 0;      // layer range [lo, hi)
++    int64_t qn = 0, gn = 0;      // QSA layers / GDN rows owned
++    int64_t qsa0 = 0, gdn0 = 0;  // global first QSA ordinal / first GDN row
++};
++
++// Concatenate one checkpoint across the source images in layer order: gdn rows, then the per-QSA-layer indexer
++// state (tails, dead, block_pos).  The PLE history is one sequence-level buffer (run by the first stage), so the
++// first non-empty copy is the conversation's; every source image's size must match its own layer carve.
++bool reshape_merge_checkpoint(const std::vector<const ConversationCheckpoint*>& cp, const std::vector<ReshapeCarve>& sc,
++                              size_t gdn_row, const ConversationStateSizes& z, int64_t n_qsa, int64_t n_gdn,
++                              ConversationCheckpoint& out) {
++    if (cp.empty() || cp.size() != sc.size()) return false;
++    out = ConversationCheckpoint{};
++    out.ids = cp[0]->ids;
++    out.imgs = cp[0]->imgs;
++    out.used = cp[0]->used;
++    out.gdn.reserve((size_t) n_gdn * gdn_row);
++    out.tails.reserve((size_t) n_qsa * z.tail);
++    out.dead.reserve((size_t) n_qsa * z.dead);
++    out.block_pos.reserve((size_t) n_qsa * z.block_pos);
++    for (size_t i = 0; i < cp.size(); ++i) {
++        const ConversationCheckpoint& c = *cp[i];
++        if (c.gdn.size() != (size_t) sc[i].gn * gdn_row || c.tails.size() != (size_t) sc[i].qn * z.tail ||
++            c.dead.size() != (size_t) sc[i].qn * z.dead || c.block_pos.size() != (size_t) sc[i].qn * z.block_pos ||
++            (!c.ple.empty() && c.ple.size() != z.ple))
++            return false;
++        out.gdn.insert(out.gdn.end(), c.gdn.begin(), c.gdn.end());
++        out.tails.insert(out.tails.end(), c.tails.begin(), c.tails.end());
++        out.dead.insert(out.dead.end(), c.dead.begin(), c.dead.end());
++        out.block_pos.insert(out.block_pos.end(), c.block_pos.begin(), c.block_pos.end());
++        if (out.ple.empty() && !c.ple.empty()) out.ple = c.ple;
++    }
++    if (z.ple > 0 && out.ple.empty()) return false;
++    return out.gdn.size() == (size_t) n_gdn * gdn_row && out.tails.size() == (size_t) n_qsa * z.tail &&
++           out.dead.size() == (size_t) n_qsa * z.dead && out.block_pos.size() == (size_t) n_qsa * z.block_pos;
++}
++
++// Slice a whole-model checkpoint into the carve `c` (its GDN rows and QSA layers); the PLE history is copied whole.
++ConversationCheckpoint reshape_slice_checkpoint(const ConversationCheckpoint& whole, const ReshapeCarve& c,
++                                                size_t gdn_row, const ConversationStateSizes& z) {
++    ConversationCheckpoint out;
++    out.ids = whole.ids;
++    out.imgs = whole.imgs;
++    out.used = whole.used;
++    out.ple = whole.ple;
++    const size_t g0 = (size_t) c.gdn0 * gdn_row, g1 = (size_t) (c.gdn0 + c.gn) * gdn_row;
++    out.gdn.assign(whole.gdn.begin() + (ptrdiff_t) g0, whole.gdn.begin() + (ptrdiff_t) g1);
++    const size_t q0 = (size_t) c.qsa0, q1 = (size_t) (c.qsa0 + c.qn);
++    out.tails.assign(whole.tails.begin() + (ptrdiff_t) (q0 * z.tail),
++                     whole.tails.begin() + (ptrdiff_t) (q1 * z.tail));
++    out.dead.assign(whole.dead.begin() + (ptrdiff_t) (q0 * z.dead),
++                    whole.dead.begin() + (ptrdiff_t) (q1 * z.dead));
++    out.block_pos.assign(whole.block_pos.begin() + (ptrdiff_t) (q0 * z.block_pos),
++                         whole.block_pos.begin() + (ptrdiff_t) (q1 * z.block_pos));
++    return out;
++}
++} // namespace
++
++bool conversation_session_reshape_limits(SessionReadLimits& out, const SessionState& main_ss,
++                                         const std::vector<const SessionState*>& stage_ss, const QsaState* main_draft,
++                                         const std::vector<const QsaState*>& stage_drafts, const ModelGeometry& g,
++                                         uint64_t max_tokens, uint64_t max_checkpoints, std::string& error) {
++    ConversationStateSizes z;
++    if (!conversation_state_sizes(g, z, error)) return false;
++    const int64_t n_qsa = g.n_qsa_layers();
++    if (n_qsa <= 0) return fail(error, "reshape limits: the model has no attention layers");
++    bool has_draft = main_draft != nullptr;
++    for (const QsaState* d : stage_drafts) if (d != nullptr) has_draft = true;
++    if (stage_ss.size() != stage_drafts.size()) return fail(error, "reshape limits: stage tables differ in size");
++    // the largest token capacity among the runtime's sessions and draft: a file from another layout may have been
++    // written by the carve with the larger cell count
++    int64_t cells = main_ss.max_cells;
++    for (const SessionState* s : stage_ss) if (s && s->max_cells > cells) cells = s->max_cells;
++    if (main_draft && main_draft->max_cells > cells) cells = main_draft->max_cells;
++    for (const QsaState* d : stage_drafts) if (d && d->max_cells > cells) cells = d->max_cells;
++    const uint64_t tokens = std::min<uint64_t>(max_tokens, (uint64_t) std::max<int64_t>(cells, 0));
++    SessionReadLimits l = out;   // keeps max_file_bytes / admit / progress
++    l.max_tokens = tokens;
++    l.max_checkpoints = max_checkpoints;
++    l.max_kv_layers = (uint64_t) n_qsa + (has_draft ? 1u : 0u);
++    l.geometry = geometry_key(g);
++    l.layer_range.reset();
++    l.max_state_bytes = {z.gdn, z.ple, (uint64_t) n_qsa * z.tail, (uint64_t) n_qsa * z.dead,
++                         (uint64_t) n_qsa * z.block_pos};
++    l.max_kv_bytes.assign((size_t) l.max_kv_layers, {});
++    auto place = [&](const QsaState& st, bool index, size_t ord) -> bool {
++        const int64_t upto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(st.max_cells, 0));
++        std::array<uint64_t, 5> ps{};
++        if (!conversation_kv_part_sizes(st, g, upto, index, ps, error)) return false;
++        for (int p = 0; p < 5; ++p) l.max_kv_bytes[ord][p] = std::max(l.max_kv_bytes[ord][p], ps[p]);
++        return true;
++    };
++    for (size_t j = 0; j < owned_qsa(main_ss); ++j)
++        if (!place(owned(main_ss, j), true, (size_t) main_ss.qsa_ord0 + j)) return false;
++    for (const SessionState* s : stage_ss) {
++        if (!s) continue;
++        for (size_t j = 0; j < owned_qsa(*s); ++j)
++            if (!place(owned(*s, j), true, (size_t) s->qsa_ord0 + j)) return false;
++    }
++    auto place_draft = [&](const QsaState* d) -> bool {
++        return !d || place(*d, false, (size_t) n_qsa);
++    };
++    if (!place_draft(main_draft)) return false;
++    for (const QsaState* d : stage_drafts)
++        if (!place_draft(d)) return false;
++    out = std::move(l);
++    return true;
++}
++
++bool conversation_session_reshape(SavedConversation& image, const SessionState& main_ss,
++                                  const std::vector<const SessionState*>& stage_ss, const QsaState* main_draft,
++                                  const std::vector<const QsaState*>& stage_drafts, const ModelGeometry& g,
++                                  std::string& error) {
++    const auto key = geometry_key(g);
++    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
++    const int64_t n_qsa = g.n_qsa_layers(), n_gdn = g.n_gdn_layers();
++    ConversationStateSizes z;
++    if (!conversation_state_sizes(g, z, error)) return false;
++    if (n_qsa <= 0 || n_gdn < 0) return fail(error, "reshape: invalid model geometry");
++    const size_t gdn_row = n_gdn > 0 ? z.gdn / (size_t) n_gdn : 0;
++    if (n_gdn > 0 && (gdn_row == 0 || z.gdn % (size_t) n_gdn)) return fail(error, "reshape: invalid GDN state size");
++
++    // the runtime's carves: main, then each later stage in stage order (must tile [0, n_layers) in order)
++    std::vector<ReshapeCarve> target;
++    auto add_target = [&](const SessionState& s, const QsaState* d) -> bool {
++        ReshapeCarve c;
++        c.ss = &s; c.draft = d;
++        c.lo = s.layer_lo; c.hi = s.layer_hi;
++        if (c.lo < 0 || c.hi > g.n_layers || c.lo >= c.hi)
++            return fail(error, "reshape: runtime carve has an invalid layer range");
++        if (!target.empty() && target.back().hi != c.lo)
++            return fail(error, "reshape: runtime carves are not contiguous");
++        c.qn = c.hi / I - c.lo / I;
++        c.gn = (c.hi - c.lo) - c.qn;
++        c.qsa0 = c.lo / I;
++        c.gdn0 = c.lo - c.lo / I;
++        // looped-adapter extra slots or an empty QSA range are outside what a re-carve handles
++        if (c.qn < 1 || s.qsa_ord0 != c.qsa0 || s.qsa_alloc != c.qn || s.gdn_alloc != c.gn)
++            return fail(error, "reshape: unsupported runtime layer carve (empty range or extra loop slots)");
++        target.push_back(c);
++        return true;
++    };
++    if (!add_target(main_ss, main_draft)) return false;
++    if (stage_ss.size() != stage_drafts.size()) return fail(error, "reshape: stage tables differ in size");
++    for (size_t k = 0; k < stage_ss.size(); ++k) {
++        if (!stage_ss[k]) return fail(error, "reshape: missing stage session");
++        if (!add_target(*stage_ss[k], stage_drafts[k])) return false;
++    }
++    if (target.front().lo != 0 || target.back().hi != g.n_layers)
++        return fail(error, "reshape: runtime carves do not cover the model");
++    int draft_owner = -1;
++    for (size_t t = 0; t < target.size(); ++t)
++        if (target[t].draft) {
++            if (draft_owner >= 0) return fail(error, "reshape: two runtime carves own the draft layer");
++            draft_owner = (int) t;
++        }
++
++    // the file's images: main then stage_images, tiling [0, n_layers) in order
++    std::vector<SavedConversation*> src;
++    src.push_back(&image);
++    for (auto& si : image.stage_images) src.push_back(&si);
++    std::vector<ReshapeCarve> sc;
++    int64_t expect_lo = 0;
++    size_t draft_images = 0;
++    for (size_t i = 0; i < src.size(); ++i) {
++        const SavedConversation& s = *src[i];
++        if (s.geometry != key) return fail(error, "reshape: the session file has another model geometry");
++        ReshapeCarve c;
++        c.lo = s.layer_lo; c.hi = s.layer_hi;
++        if (c.lo != expect_lo || c.hi <= c.lo || c.hi > g.n_layers)
++            return fail(error, "reshape: the session images do not tile the model's layers");
++        c.qn = c.hi / I - c.lo / I;
++        c.gn = (c.hi - c.lo) - c.qn;
++        c.qsa0 = c.lo / I;
++        c.gdn0 = c.lo - c.lo / I;
++        if (c.qn < 1) return fail(error, "reshape: a session image holds no attention layer");
++        if (s.kv.size() != (size_t) c.qn && s.kv.size() != (size_t) c.qn + 1)
++            return fail(error, "reshape: a session image's K/V layer count does not match its layer range");
++        if (s.kv.size() == (size_t) c.qn + 1) ++draft_images;
++        sc.push_back(c);
++        expect_lo = c.hi;
++    }
++    if (expect_lo != g.n_layers) return fail(error, "reshape: the session images do not cover the whole model");
++    if (draft_images > 1) return fail(error, "reshape: two session images hold the draft K/V");
++    if ((draft_owner >= 0) != (draft_images == 1))
++        return fail(error, "reshape: the file and this runtime disagree on the draft layer");
++
++    // all images must describe the same conversation, the same checkpoints and the same mode flags
++    for (size_t i = 1; i < src.size(); ++i) {
++        if (src[i]->live.ids != image.live.ids || !(src[i]->live.imgs == image.live.imgs))
++            return fail(error, "reshape: the session images hold different conversations");
++        if (src[i]->checkpoints.size() != image.checkpoints.size())
++            return fail(error, "reshape: the session images hold different checkpoint counts");
++        for (size_t j = 0; j < image.checkpoints.size(); ++j)
++            if (src[i]->checkpoints[j].ids != image.checkpoints[j].ids ||
++                !(src[i]->checkpoints[j].imgs == image.checkpoints[j].imgs))
++                return fail(error, "reshape: the session images' checkpoints differ");
++        if (src[i]->cvec != image.cvec
++#ifdef STRATA_WITH_LOOP
++            || src[i]->loop_key != image.loop_key
++#endif
++            )
++            return fail(error, "reshape: the session images disagree on the control vector or loop mode");
++    }
++
++    // whole-model checkpoint state
++    SavedConversation whole;
++    whole.geometry = key;
++    whole.layer_lo = 0;
++    whole.layer_hi = g.n_layers;
++    whole.cvec = image.cvec;
++#ifdef STRATA_WITH_LOOP
++    whole.loop_key = image.loop_key;
++#endif
++    std::vector<const ConversationCheckpoint*> cps;
++    cps.reserve(src.size());
++    for (SavedConversation* s : src) cps.push_back(&s->live);
++    if (!reshape_merge_checkpoint(cps, sc, gdn_row, z, n_qsa, n_gdn, whole.live))
++        return fail(error, "reshape: the live running state does not match the session images' layer ranges");
++    whole.checkpoints.resize(image.checkpoints.size());
++    for (size_t j = 0; j < image.checkpoints.size(); ++j) {
++        cps.clear();
++        for (SavedConversation* s : src) cps.push_back(&s->checkpoints[j]);
++        if (!reshape_merge_checkpoint(cps, sc, gdn_row, z, n_qsa, n_gdn, whole.checkpoints[j]))
++            return fail(error, "reshape: a checkpoint's running state does not match the session images' layer ranges");
++    }
++
++    // K/V: every QSA layer in ordinal order, then the draft (moved, not copied)
++    std::vector<ConversationKv> layers;
++    layers.reserve((size_t) n_qsa + (draft_images ? 1u : 0u));
++    ConversationKv draft_kv;
++    bool have_draft = false;
++    for (size_t i = 0; i < src.size(); ++i) {
++        auto& kv = src[i]->kv;
++        const size_t qn = (size_t) sc[i].qn;
++        for (size_t j = 0; j < qn; ++j) layers.push_back(std::move(kv[j]));
++        if (kv.size() == qn + 1) {
++            draft_kv = std::move(kv[qn]);
++            have_draft = true;
++        }
++        kv.clear();
++    }
++    if (have_draft) layers.push_back(std::move(draft_kv));
++    if (layers.size() != (size_t) n_qsa + (have_draft ? 1u : 0u))
++        return fail(error, "reshape: unexpected K/V layer count");
++
++    // place the K/V layers and the sliced checkpoint state on the runtime's carves
++    std::vector<SavedConversation> out(target.size());
++    size_t qpos = 0;
++    bool draft_taken = false, draft_slot_used = false;
++    for (size_t t = 0; t < target.size(); ++t) {
++        const ReshapeCarve& c = target[t];
++        SavedConversation& o = out[t];
++        o.geometry = key;
++        o.layer_lo = c.lo;
++        o.layer_hi = c.hi;
++        o.cvec = whole.cvec;
++#ifdef STRATA_WITH_LOOP
++        o.loop_key = whole.loop_key;
++#endif
++        o.kv.reserve((size_t) c.qn + (c.draft ? 1u : 0u));
++        for (int64_t j = 0; j < c.qn; ++j) {
++            if (qpos >= layers.size()) return fail(error, "reshape: not enough K/V layers");
++            o.kv.push_back(std::move(layers[qpos++]));
++        }
++        if (c.draft) {
++            // the draft is the last entry of `layers` (have_draft)
++            if (!have_draft || draft_taken || layers.size() <= qpos)
++                return fail(error, "reshape: the draft K/V cannot be placed");
++            o.kv.push_back(std::move(layers.back()));
++            draft_taken = true;
++            draft_slot_used = true;
++        }
++        o.live = reshape_slice_checkpoint(whole.live, c, gdn_row, z);
++        o.checkpoints.reserve(whole.checkpoints.size());
++        for (const auto& wc : whole.checkpoints)
++            o.checkpoints.push_back(reshape_slice_checkpoint(wc, c, gdn_row, z));
++    }
++    const size_t consumed = qpos + (draft_slot_used ? 1u : 0u);
++    if (consumed != layers.size() || (have_draft && !draft_taken))
++        return fail(error, "reshape: not every K/V layer was placed");
++    image = std::move(out.front());
++    image.stage_images.clear();
++    image.stage_images.reserve(out.size() - 1);
++    for (size_t t = 1; t < out.size(); ++t) image.stage_images.push_back(std::move(out[t]));
++    return true;
++}
+ } // namespace strata::core
+--- a/src/engine/src/program/generate.cpp
++++ b/src/engine/src/program/generate.cpp
+@@ -22415,24 +22415,21 @@
+                         };
+                         const uint64_t max_tokens = (uint64_t) o.max_context;
+                         const uint64_t max_ckpts = (uint64_t) std::max(o.prompt_cache, 1);
+-                        if (!strata::core::conversation_session_read_limits(limits, ss, g, session_draft, max_tokens,
+-                                                                            max_ckpts, err)) {
++                        // Cross-layout read: a session saved on the other card layout (single <-> layer split) is
++                        // parsed under whole-model bounds and re-carved onto this runtime below.  A same-layout file
++                        // passes the strict per-stage validation unchanged.
++                        std::vector<const strata::core::SessionState*> stage_states;
++                        std::vector<const strata::core::QsaState*> stage_drafts;
++                        for (size_t k = 0; k < n_st; ++k) {
++                            stage_states.push_back(&stages[k]->ss);
++                            stage_drafts.push_back(stage_draft(k));
++                        }
++                        if (!strata::core::conversation_session_reshape_limits(
++                                limits, ss, stage_states, session_draft, stage_drafts, g, max_tokens, max_ckpts, err)) {
+                             refuse(err, strata::core::SessionError::io);
+                             continue;
+                         }
+-                        // a layer split: each later stage's image is parsed under that stage's own geometry, layer
+-                        // range and running-state / K/V bounds
+-                        limits.stages.resize(n_st);
+-                        bool stage_limits_ok = true;
+-                        for (size_t k = 0; k < n_st; ++k) {
+-                            if (!strata::core::conversation_session_stage_limits(
+-                                    limits.stages[k], stages[k]->ss, g, stage_draft(k), max_tokens, max_ckpts, err)) {
+-                                refuse(err, strata::core::SessionError::io);
+-                                stage_limits_ok = false;
+-                                break;
+-                            }
+-                        }
+-                        if (!stage_limits_ok) continue;
++                        limits.reshape = true;
+                         strata::core::SessionStatus st;
+                         if (!strata::core::session_file_read(path, id, image, bytes, err, limits, &st)) {
+                             refuse(err, st.error);
+@@ -22445,9 +22442,38 @@
+                     const double read_ms = ms();
+                     // the whole image against this engine, still without any device write
+                     blocking("validate", bytes);
+-                    if (image.stage_images.size() != n_st) {
+-                        refuse("the session file's stage image count does not match this runtime's layer split");
+-                        continue;
++                    {
++                        // A file saved on the other card layout (single card <-> layer split): re-carve it in host RAM
++                        // onto this runtime's session carve (same K/V layers and running state, regrouped).  The
++                        // strict per-carve validation below is the proof that the re-carve is exact.
++                        bool same_layout = image.stage_images.size() == n_st && image.layer_lo == ss.layer_lo &&
++                                           image.layer_hi == ss.layer_hi;
++                        for (size_t k = 0; same_layout && k < n_st; ++k)
++                            same_layout = image.stage_images[k].layer_lo == stages[k]->ss.layer_lo &&
++                                          image.stage_images[k].layer_hi == stages[k]->ss.layer_hi;
++                        if (!same_layout) {
++                            const size_t file_stages = image.stage_images.size();
++                            std::vector<const strata::core::SessionState*> sss;
++                            std::vector<const strata::core::QsaState*> sdr;
++                            for (size_t k = 0; k < n_st; ++k) {
++                                sss.push_back(&stages[k]->ss);
++                                sdr.push_back(stage_draft(k));
++                            }
++                            std::string rerr;
++                            if (!strata::core::conversation_session_reshape(image, ss, sss, session_draft, sdr, g,
++                                                                            rerr)) {
++                                refuse("the session file's card layout cannot be re-carved for this runtime: " + rerr);
++                                continue;
++                            }
++                            const std::string from = file_stages == 0
++                                ? std::string("single card session")
++                                : std::to_string(file_stages + 1) + "-card layer split";
++                            const std::string to = n_st == 0
++                                ? std::string("single card session")
++                                : std::to_string(n_st + 1) + "-card layer split";
++                            std::fprintf(stderr, "strata serve: session file re-carved for this runtime: %s -> %s\n",
++                                         from.c_str(), to.c_str());
++                        }
+                     }
+                     bool stages_valid = true;
+                     for (size_t k = 0; k < n_st; ++k) {
+--- a/src/engine/include/strata/core/conversation_file.hpp
++++ b/src/engine/include/strata/core/conversation_file.hpp
+@@ -252,6 +252,11 @@
+     // a layer split's later stages, in stage order (format v2 files only): the file must hold exactly this many stage
+     // images, each parsed under its own limits; empty: a single-session file (a layer-split file is then refused)
+     std::vector<SessionStageLimits> stages;
++    // Accept a file saved with another card layout (single session <-> layer split) for a re-carve before restore:
++    // the layer range and stage count are not compared with the runtime's and every image is parsed under the whole
++    // image limits above (conversation_session_reshape_limits fills them; the caller validates strictly afterwards).
++    // The K/V layers of all images together are capped by max_kv_layers.
++    bool reshape = false;
+ };
+ // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
+ uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);
+--- a/src/engine/include/strata/core/conversation_snapshot.hpp
++++ b/src/engine/include/strata/core/conversation_snapshot.hpp
+@@ -64,6 +64,22 @@
+                                        const QsaState* draft, uint64_t max_tokens, uint64_t max_checkpoints,
+                                        std::string& error);
+ 
++// Cross-layout restore (single card <-> layer split).  `conversation_session_reshape_limits` fills whole-model read
++// limits accepting a session file saved on ANY card layout (for SessionReadLimits::reshape reads); the caller
++// validates the parsed image strictly against its own carve afterwards, or re-carves it first:
++// `conversation_session_reshape` moves every QSA layer's K/V to the carve that owns it, concatenates/slices the
++// running state (gdn rows, per-QSA-layer indexer state, PLE history) and puts the draft K/V on the carve that owns
++// the draft (`main_draft` else the matching `stage_drafts[k]`).  Host only, no CUDA.  On failure `image` is
++// unspecified (the caller refuses it) and `error` says why.
++bool conversation_session_reshape_limits(SessionReadLimits& out, const SessionState& main_ss,
++                                         const std::vector<const SessionState*>& stage_ss, const QsaState* main_draft,
++                                         const std::vector<const QsaState*>& stage_drafts, const ModelGeometry& g,
++                                         uint64_t max_tokens, uint64_t max_checkpoints, std::string& error);
++bool conversation_session_reshape(SavedConversation& image, const SessionState& main_ss,
++                                  const std::vector<const SessionState*>& stage_ss, const QsaState* main_draft,
++                                  const std::vector<const QsaState*>& stage_drafts, const ModelGeometry& g,
++                                  std::string& error);
++
+ struct ConversationStateSizes {
+     size_t gdn = 0, ple = 0, tail = 0, dead = 0, block_pos = 0;
+ };
