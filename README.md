@@ -11,6 +11,21 @@ A single-file, OpenAI-compatible proxy that manages KV-cache slots in three tier
 
 A home server has limited VRAM. Running a batching engine to hold several sequences in VRAM multiplies KV memory and shrinks the context window that still fits. This proxy takes the opposite trade: the engine serves one sequence at a time at full speed with the whole context window in VRAM, and concurrency is handled at the session level. A conversation that is not generating occupies no GPU; its KV cache waits in RAM (or SSD) as a slot and is restored when needed.
 
+### Core idea and design contributions
+
+**Core idea.** Keep the engine single-session, full-speed, with the whole context in VRAM; treat each conversation's KV cache as a swappable slot; manage three storage tiers (VRAM / RAM / SSD) outside the engine so that switching conversations costs a slot restore (~0.7 s) instead of a prefill (~6.4 s).
+
+**Design contributions.**
+
+| Contribution | What it is | Why it is different |
+|---|---|---|
+| External three-tier slot manager | Single-file proxy over the engine's HTTP session save/restore API: automatic switch on request, idle save, memory-aware warm budget, archive-on-stop SSD policy, model-fingerprint + session/prefix keying, similarity fallback | Tiered KV caching and prefix reuse exist inside paged engines (vLLM APC, SGLang HiCache, LMCache) or as manual slot APIs (llama.cpp); this makes three-tier switching automatic and external for a non-paged single-session engine, with no engine internals on the main path |
+| Checkpoint-granular reuse model | Explicit account of what a slot can reuse: the engine's checkpoint (recurrent-state snapshot + positional KV), one per saved slot; the match ratio only picks the slot, never the reused amount; compaction tuning with `--prompt-cache 24 --prompt-cache-spread` | Turns a hidden engine constraint into an operating model with measured consequences (614 s → 10 s-class on compaction) and explains why token/block-level reuse requires engine changes |
+| Cross-layout slot portability | Patch `0001`: merge per-stage session images on the host and re-slice them for the running GPU layout, so single-GPU and layer-split presets share one slot pool | Lets a machine that switches presets keep parked conversations usable instead of invalidating them |
+| Measured characterization and negative result | Home-server numbers (restore vs prefill, slot sizes, warm capacity) and a documented batch-slot attempt with a cost breakdown (per-window overhead, VRAM split, host RAM) | Gives reproducible data and records what did not work, so the same path need not be repeated blindly |
+
+**Positioning.** The project does not claim a new KV algorithm or a new cache data structure. Its contribution is the system design and implementation above: making tiered, checkpoint-granular session slots work as a lightweight external layer for a single-session local engine, with the trade-offs measured and written down. Related approaches (vLLM automatic prefix caching, SGLang HiCache, LMCache, llama.cpp `--cache-ram` and slot save/restore) are credited in section 7.
+
 ### Request flow
 
 ```mermaid
