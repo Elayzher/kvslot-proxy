@@ -1,9 +1,12 @@
 # kvslot-proxy
 
-**Swap KV caches between conversations instead of re-prefilling them.** An OpenAI-compatible
-proxy for a local `llama-server` / [Strata](https://github.com/Niko1221/Strata) engine that keeps
-idle conversations parked in RAM or on SSD and brings the right one back in under a second —
-giving a single-session engine the feel of a concurrent server on home-server hardware.
+**A lightweight, local implementation of automatic KV hot / warm / cold slot switching.**
+A single-file OpenAI-compatible proxy in front of a local `llama-server` /
+[Strata](https://github.com/Niko1221/Strata) engine: when a conversation goes idle or another one
+arrives, the live KV cache is saved as a slot and parked in RAM or on SSD; the next matching
+request brings the right slot back in under a second instead of re-prefilling. One engine serves
+one session at a time at full speed, and session switching gives it the feel of a concurrent
+server on home-server hardware.
 
 English | [中文](README.zh-CN.md)
 
@@ -12,10 +15,11 @@ English | [中文](README.zh-CN.md)
 | | |
 |---|---|
 | **What it is** | A single-file Python proxy (standard library only) between your clients and the engine. Clients see a normal OpenAI `/v1/chat/completions` endpoint. |
-| **What it does** | Saves the live KV cache when a conversation goes idle or is replaced, restores the best-matching saved slot for the next request, and manages **hot (VRAM) / warm (RAM) / cold (SSD)** tiers with budgets and cleanup. |
+| **Main job** | Automatic **hot (VRAM) / warm (RAM) / cold (SSD)** KV slot management: save the live session when it goes idle or is replaced, pick and restore the best-matching slot for the next request, enforce RAM/SSD budgets, TTL and LRU, archive on shutdown. |
+| **Reuse granularity** | **Checkpoint-based** — the finest state the engine can save/restore through its API. Why not tokens/blocks/trees is explained in ["What gets reused: checkpoints, and why not finer"](#what-gets-reused-checkpoints-and-why-not-finer). |
 | **Why it exists** | A home server cannot afford batching-engine concurrency in VRAM. Swapping slots at the session level gives the feel of concurrency while VRAM stays dedicated to one long context — and cheap DDR3 keeps dozens of long-context slots in RAM. |
 | **Built and tested on** | Ubuntu, 2× V100 16GB, X99 board, 125 GB DDR3, Strata 0.2.31. One machine; not production software. |
-| **Works with** | **Strata** (0.2.31, Linux/CUDA): full three-tier behaviour; single-GPU, layer-split and peer layouts all supported. Batch slots (`patches/0002`) are experimental: correctness works, but throughput did not improve in our tests (see below). **llama.cpp `llama-server`**: legacy path tested and working (one hot slot + save/restore to slot files on disk, no warm tier). |
+| **Works with** | **Strata** (0.2.31, Linux/CUDA): full three-tier behaviour; single-GPU, layer-split and peer layouts all supported. **llama.cpp `llama-server`**: legacy path (one hot slot + save/restore to disk, no warm tier). **Secondary / experimental:** batch (parallel) slots — correctness works, but throughput was worse in our tests, not the default; see "Secondary and experimental work". |
 
 **Headline numbers** (measured there; ~10K-token prompt unless noted):
 
@@ -90,6 +94,91 @@ The key for a request is the model fingerprint plus an explicit session id (`ses
 request's **stable prefix**: everything up to and including the first user message. A restored
 slot lets the engine resume instead of prefilling the prompt from scratch.
 
+### What gets reused: checkpoints, and why not finer
+
+The diagram shows *which* slot is restored; the next question is *how much* of it can be reused.
+A slot is reused at the granularity of the engine's **checkpoint**, not per token, per KV block
+or through a shared prefix tree. That is not a shortcut — it follows directly from the project
+being a lightweight proxy: it runs outside the engine, talks to it only over HTTP, and
+persists/restores sessions through the engine's own save/restore API. The finest state the engine
+can hand over that way is a checkpoint, so that is what a slot carries. ("Checkpoint" is this
+engine's term; other engines expose reuse at other granularities — vLLM, for example, caches
+full KV blocks by hash, default block size 16 tokens, which is not a checkpoint.)
+
+What the engine keeps, and what can be cut:
+
+- **Positional part**: attention K/V, one entry per token position. In principle any prefix
+  length could be sliced out of it.
+- **Recurrent part**: recurrence/convolution history that summarises "everything so far" and
+  **cannot be rewound**. A **checkpoint** is a copy of this part: ~118 MB of host RAM each,
+  written only at boundaries while a prompt is read (end of the system/tool block, turn
+  boundaries, and every `--prompt-cache-every` tokens).
+- A restore can only resume from a checkpoint that is a prefix of the new prompt. Everything
+  after that checkpoint is re-read even though its positional KV is still in the file.
+
+Checkpoint **placement and selection** (when a checkpoint is taken, how many are kept, how they
+are spread) is the engine's choice, controlled by engine flags such as `--prompt-cache` and
+`--prompt-cache-spread`; the proxy only saves and restores whatever checkpoint the engine hands
+over. It is therefore an operating detail of the main line, not a separate branch — the only
+branch-like experiments in this repository are listed under "Secondary and experimental work".
+Changing what the engine checkpoints (e.g. multiple checkpoints per saved slot or block-level
+sharing) would be an engine change and is not implemented.
+
+Why not a finer granularity:
+
+| Alternative | What it would need | Why the proxy does not do it |
+|---|---|---|
+| Per-token / per-block offload | Engine-internal KV streaming between VRAM and host RAM, plus a way to snapshot/restore arbitrary positions | Strata already streams KV between VRAM and host during decode, but that serves the *live* context and is not exposed through the HTTP API; a proxy cannot read engine memory or cut a session at an arbitrary token. |
+| Paged blocks / block-hash prefix caching (vLLM-style) | Paged KV allocator and block table inside the engine; vLLM's automatic prefix caching hashes **full blocks** (default block size 16 tokens, configurable) by parent hash + block tokens and shares them by reference count | It works there because a pure-attention KV is positional and can be cut at any block boundary. Doing the same here would need paged allocation, block tables and reference counting inside the engine — the opposite of a single-file, engine-agnostic proxy, and Strata's session API only hands over whole checkpoints. |
+| Radix/prefix tree across many sessions | Shared KV blocks between sessions with reference counting | Same engine-internal requirement; the proxy can choose which saved session to restore, but cannot merge or share blocks between two saved sessions. |
+| Whole-prompt exact match only | Hash of the whole prompt | Too brittle for agent histories (compaction rewrites tails); prefix similarity picks the closest slot, but how much is actually reused is still bounded by the checkpoint. |
+| **Checkpoint (chosen)** | The engine's own session save/restore | Atomic, layout-aware state the engine already serialises and restores; works across restarts and processes, and across GPU layouts with patch `0001`, with no engine fork. |
+
+What that means in practice:
+
+- A saved session file carries **one** checkpoint (the deepest one). A cross-slot restore is either
+  an exact continuation or falls back to that one checkpoint; if the checkpoint lies past the
+  divergence point, nothing is reused. Measured: slots matched at 74% / 70% still restored with
+  `0 reused`.
+- Therefore **lowering `KV_MATCH_RATIO` (65%) does not help**: it decides which slot is picked,
+  not how much of it can be reused.
+- In short, reuse is "up to the last common checkpoint", not "up to the last common token". That
+  is the price of leaving the engine untouched. Inside a live session, keeping more checkpoints
+  buys back most of the loss for rewrites and compaction.
+
+**Is this granularity a fit, or an oversight?** Both, honestly. For the common agent pattern —
+a session continues, or another session switches in and back — the deepest checkpoint is at the
+end of the prompt, so checkpoint granularity costs nothing. It costs when history before the
+deepest checkpoint is rewritten (compaction, branching), and that is where more checkpoints
+(`--prompt-cache 24 --prompt-cache-spread`) are needed. What we have **not** done is save
+several checkpoints inside one session file: that needs a small engine change and ~118 MB per
+extra checkpoint per slot, which would bloat every parked slot in RAM and SSD. It is a known
+limitation, not a claim that finer reuse is impossible; block-level sharing would need engine
+internals and is out of scope for a lightweight proxy.
+
+#### Compaction and history rewrites need more checkpoints
+
+- `--prompt-cache N` (default 6) caps the checkpoints kept in a live session; eviction is LRU.
+  In a long conversation the middle checkpoints are evicted, so a request that rewrites the last
+  N tokens back (a compaction pass, for example) finds no checkpoint at or before its end, falls
+  back to the root checkpoint and re-reads almost everything. Measured on a 796K-token session: a
+  652,528-token compaction request reused 10,137 tokens and re-read 642,391 (614 s).
+- Run the engine with `--prompt-cache 24 --prompt-cache-spread` when sessions get compacted:
+  checkpoints are kept spread back from the conversation's end (dense near it, thinner further
+  back), so rewinding N tokens re-reads about N. ~118 MB of host RAM per checkpoint (6 → 24 ≈
+  +2.1 GB); host memory and copies only — no effect on model throughput.
+- A compaction pass that lands on a live checkpoint (390K case) reused 389,532 tokens and
+  re-read 149 (10 s).
+
+```mermaid
+flowchart TB
+    Q["A request that rewrites the last N tokens<br/>(a compaction pass): where can it resume?"]
+    Q --> A["Default --prompt-cache 6, LRU eviction<br/>mid-session checkpoints are evicted and the request<br/>ends before the survivors → falls back to the root"]
+    Q --> B["--prompt-cache 24 --prompt-cache-spread<br/>checkpoints are packed back from the session end<br/>rewinding N tokens re-reads about N"]
+    A --> A1["Measured, 650K compaction:<br/>10,137 reused + 642,391 re-read = 614 s"]
+    B --> B1["Measured, 390K compaction:<br/>389,532 reused + 149 re-read = 10 s"]
+```
+
 ## Why this design
 
 A home server has limited VRAM, and an agent workload pulls in three directions at once: a
@@ -106,6 +195,11 @@ SSD) as a slot and comes back in 0.4–0.8 s for the slot sizes measured below. 
 bursty — a model call, then tool work or a user reply, then the next call — so swapping slots
 replaces re-prefilling (seconds to minutes), and interleaved conversations feel close to a
 batching server while VRAM stays dedicated to one long context.
+
+That trade has a matching cost, accepted on purpose: reuse is checkpoint-granular (see above)
+rather than token-granular, because finer reuse would mean changing the engine instead of
+wrapping it. What the design buys in return is portability and simplicity — one Python file,
+one HTTP API, works with any engine build that can save and restore sessions.
 
 The RAM tier is where a platform like X99 shines: DDR3 is very cheap, so 125 GB of RAM can park
 many long-context slots in `/dev/shm` — capacity that would be prohibitive as VRAM.
@@ -160,32 +254,9 @@ folder and lose the memory headroom guard; not tested there.
 | Two-GPU modes | Both dual-card modes work and were tested: layer split (`--layer-split`) and peer (the second card caches expert weights only; the whole K/V stays on the main card). Dual-card session files are format v2 (per-stage images), an engine change of ours from 12-20; make sure your Strata build has it. |
 | Single ↔ two-GPU restores | Needs `patches/0001-cross-topology-session-reshape.patch` (made against 0.2.31 sources; newer versions may need a rebase). |
 | Cross-slot reuse | Checkpoint-based; a saved slot carries one checkpoint (see "Pitfalls"). |
-| Batch (parallel) slots | **Experimental; works, but not faster in our tests.** With `patches/0002-batch-slot-session.patch` and `"parallel": N` (or `--batch N`) the proxy keeps one hot session per batch slot, so up to N conversations can run concurrently in VRAM and a request that finds all slots busy waits for one. On our 2×V100 machine single-request decode and total throughput were both worse than the single-slot setup, so the default stays single-slot. See [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md) for the numbers. Without the patch an engine refuses session files under `--batch`, and the proxy falls back to treating that preset as incapable (as before). |
+| Batch (parallel) slots | **Experimental, secondary — not the main line.** Correctness works, but throughput was worse than single-slot in our tests; not the default. See "Secondary and experimental work". |
 | Rejected presets | No `slot_save_path`, a model name starting with `hy4-flash`, or parallel/batch flags on an engine without the batch-slot patch. |
-| `llama-server` | Legacy path works (tested with `llama-server` + a 0.5B model): one hot slot + save/restore via `--slot-save-path` + LRU over saved slot files. No WARM tier (saved slots go straight to disk); the three tiers are not wired to it. |
-
-**Batch slots: an attempt and what it showed (2026-12-21).** We tried letting the engine serve
-`"parallel": 2` batch slots on two V100 16GB cards (`--batch-mtp --batch-groups 1`) with one
-hot session per slot. The mechanics worked — two 300-token generations ran at once in 6.9 s
-total, a third request queued ≈5.5 s, an evicted slot saved to warm (≈0.4 s) and restored with
-`cache_n 914` (162 ms prefill), and slot files stayed interchangeable with the single-slot
-layout. **But the speed did not meet expectations:** single-request decode was ≈70–78 tok/s
-(versus ≈127–133 tok/s single-slot), two concurrent requests summed to ≈97–114 tok/s, cold
-15.6K prefill dropped to ≈745–796 tok/s (versus ≈1358–1587), and the host lost ~48 GB more RAM.
-We have not established whether this is our patch/proxy handling or the engine's batch
-scheduler's own fixed per-window cost; the current engine logs suggest the latter is at least
-part of it. We therefore **do not recommend it as a default** and run a single slot; the patch
-and proxy support remain for experiments. Full numbers and the three candidate causes are in
-[`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md).
-Idle auto-save applies per slot, and `presave`/`archive`/`evict` save every hot slot that holds
-at least `MIN_COLD_TOKENS` tokens.
-
-**Tested against llama.cpp (2026-12-21).** With an off-the-shelf `llama-server` (CPU, 0.5B
-model, its own ports 18000 / 18081 and a scratch directory — the live config was not touched),
-four requests: switching agent saved the slot (≈18 MB / 1498 tokens); switching back restored
-it in 0.07 s with 1496 tokens cached (cold start was 2.68 s); the same agent again was a hot hit
-in 0.05 s. So swapping instead of re-prefilling holds on llama.cpp too — slots simply land in
-`--slot-save-path`, with no `/dev/shm` warm tier and no archive step.
+| `llama-server` | Legacy path works (one hot slot + save/restore via `--slot-save-path` + LRU over saved slot files); no WARM tier. Secondary path — the three-tier logic runs on Strata. See "Secondary and experimental work". |
 
 **Local conventions to edit for your setup** (all in `kvslot_proxy.py`, small changes):
 
@@ -212,44 +283,11 @@ save/restore is built in), but we have not measured that combination.
 
 ## Pitfalls and technical notes
 
-### Restore is checkpoint-based, not token-based
+### Checkpoint-based reuse
 
-- The engine keeps two kinds of state: a **positional** part (attention KV, one entry per token
-  position) and a **recurrent** part (recurrence and convolution history that describes
-  "everything so far" and cannot be rewound). A **checkpoint** is a copy of the recurrent part:
-  ~118 MB of host RAM each, written only at boundaries while a prompt is read (end of the
-  system/tool block, turn boundaries, and every `--prompt-cache-every` tokens).
-- A restore can only resume from a checkpoint that is a prefix of the new prompt. Everything
-  after that checkpoint is re-read even though its positional KV is still in the file.
-- A saved session file carries **one** checkpoint (the deepest one). So a cross-slot restore is
-  either an exact continuation or falls back to that single checkpoint; if the checkpoint lies
-  past the divergence point, nothing is reused. Measured: slots matched at 74% / 70% still
-  restored with `0 reused`.
-- Therefore **lowering `KV_MATCH_RATIO` (65%) does not help**: it decides which slot is picked,
-  not how much of it can be reused.
-
-### Compaction and history rewrites need more checkpoints
-
-- `--prompt-cache N` (default 6) caps the checkpoints kept in a live session; eviction is LRU.
-  In a long conversation the middle checkpoints are evicted, so a request that rewrites the last
-  N tokens back (a compaction pass, for example) finds no checkpoint at or before its end, falls
-  back to the root checkpoint and re-reads almost everything. Measured on a 796K-token session: a
-  652,528-token compaction request reused 10,137 tokens and re-read 642,391 (614 s).
-- Run the engine with `--prompt-cache 24 --prompt-cache-spread` when sessions get compacted:
-  checkpoints are kept spread back from the conversation's end (dense near it, thinner further
-  back), so rewinding N tokens re-reads about N. ~118 MB of host RAM per checkpoint (6 → 24 ≈
-  +2.1 GB); host memory and copies only — no effect on model throughput.
-- A compaction pass that lands on a live checkpoint (390K case) reused 389,532 tokens and
-  re-read 149 (10 s).
-
-```mermaid
-flowchart TB
-    Q["A request that rewrites the last N tokens<br/>(a compaction pass): where can it resume?"]
-    Q --> A["Default --prompt-cache 6, LRU eviction<br/>mid-session checkpoints are evicted and the request<br/>ends before the survivors → falls back to the root"]
-    Q --> B["--prompt-cache 24 --prompt-cache-spread<br/>checkpoints are packed back from the session end<br/>rewinding N tokens re-reads about N"]
-    A --> A1["Measured, 650K compaction:<br/>10,137 reused + 642,391 re-read = 614 s"]
-    B --> B1["Measured, 390K compaction:<br/>389,532 reused + 149 re-read = 10 s"]
-```
+Why reuse is checkpoint-based (and not per token/block) is explained in
+["What gets reused: checkpoints, and why not finer"](#what-gets-reused-checkpoints-and-why-not-finer)
+above, including the compaction / `--prompt-cache` notes.
 
 ### Single GPU vs two-GPU layer split
 
@@ -337,25 +375,61 @@ quantised KV, unless noted).
 Preset names and their config paths live in `PRESET_CFG` near the top of the "strata smart KV
 tiers" section; edit them to match your setup.
 
+## Secondary and experimental work
+
+These are **not** the main line of this repository (lightweight automatic hot/warm/cold slot
+switching for one engine session). They are kept because they work and the data is useful.
+
+### Batch (parallel) slots — experimental, not recommended as default (2026-12-21)
+
+We tried letting the engine serve `"parallel": 2` batch slots on two V100 16GB cards
+(`--batch-mtp --batch-groups 1`) with one hot session per slot (`patches/0002`, `id_slot`).
+Correctness worked: two 300-token generations ran at once in 6.9 s total, a third request queued
+≈5.5 s, an evicted slot saved to warm (≈0.4 s) and restored with `cache_n 914` (162 ms prefill),
+and slot files stayed interchangeable with the single-slot layout. **But speed did not meet
+expectations:** single-request decode was ≈70–78 tok/s (versus ≈127–133 single-slot), two
+concurrent requests summed to ≈97–114 tok/s, cold 15.6K prefill dropped to ≈745–796 tok/s (versus
+≈1358–1587), and host RAM use grew by ~48 GB. We have not established whether this is our
+patch/proxy handling or the engine's batch scheduler's own per-window cost; engine logs suggest
+the latter is at least part of it. The proxy keeps the capability (idle auto-save, `presave`,
+`archive`, `evict` act per slot; without the patch an engine refuses session files under
+`--batch` and the preset is treated as incapable), but the default remains a single slot.
+Full numbers and the three candidate causes: [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md).
+
+### llama.cpp legacy path (2026-12-21)
+
+With an off-the-shelf `llama-server` (CPU, 0.5B model, its own ports 18000 / 18081 and a scratch
+directory — the live config was not touched), four requests: switching agent saved the slot
+(≈18 MB / 1498 tokens); switching back restored it in 0.07 s with 1496 tokens cached (cold start
+was 2.68 s); the same agent again was a hot hit in 0.05 s. So swapping instead of re-prefilling
+holds on llama.cpp too — slots simply land in `--slot-save-path`, with no `/dev/shm` warm tier
+and no archive step. This path has only one hot slot and a cold LRU; the three-tier logic is
+Strata-only for now.
+
+### Cross-layout patch
+
+Single-GPU ↔ two-GPU layer-split restores need `patches/0001-cross-topology-session-reshape.patch`.
+It supports the main line (slot portability across GPU layouts) and is covered in
+"Pitfalls and technical notes" and "Patches".
+
 ## Scope and known limits
 
 - **The three-tier logic (WARM / COLD / archive / similarity matching) currently runs only when
   the upstream is Strata.** With `llama-server` the proxy falls back to a simpler path: one hot
   slot plus manual save/restore through llama.cpp's `/slots/:id?action=save|restore|erase`, with
   a cold LRU. Bringing the tiers to llama.cpp is not done yet.
-- **Hot slots: one by default; one per batch slot only as an experiment.** A single-slot engine
-  stays serial (one request at a time). With `patches/0002` and `"parallel": N` there are N hot
-  slots and up to N concurrent requests; this works but was slower than a single slot on our
-  machine (see `docs/attempt-batch-slots-20261221.md`).
 - **Cross-layout restore** (a session saved on one GPU layout restored on another) needs the
   engine patch in `patches/`; stock Strata does not have it. Not submitted upstream; if an issue
   or PR is opened, the link will be added here.
 - **Restore is checkpoint-based.** A saved slot carries one checkpoint; a matched slot can
   therefore reuse nothing if that checkpoint is past the divergence point, and a live session
   only benefits from the checkpoints it still keeps (`--prompt-cache`, `--prompt-cache-spread`).
-  See "Pitfalls and technical notes".
+  See "What gets reused" above.
 - **Strata only, Linux, CUDA build.** The patch base is Strata 0.2.31 (engine 0.1.74). Tested on
   one machine; not production software.
+- **Hot slots: one by default.** A single-slot engine serves one request at a time; other
+  conversations wait in WARM/COLD as slots. One hot slot per batch slot (`patches/0002`) exists
+  only as an experiment and was slower in our tests (see "Secondary and experimental work").
 
 ## Patches
 
