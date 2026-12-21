@@ -2,18 +2,18 @@
 
 A single-file, OpenAI-compatible proxy that manages KV-cache slots in three tiers — **hot (VRAM) / warm (RAM) / cold (SSD)** — for a local single-session LLM engine. When a conversation goes idle or another one arrives, the live KV cache is saved as a slot; the next matching request restores it instead of re-prefilling the prompt.
 
+- **Scope:** an external extension of the engine's own session cache. When the live set fits in that cache (`--prompt-cache 24` on Strata), a direct connection already hits and is ≈0.3 s/request faster than going through the proxy; the gain appears only when a conversation is *not* in the engine cache — more live sessions than the cache holds, an engine/proxy restart, or a slot archived to SSD. See [Where the gain shows up](#where-the-gain-shows-up).
 - **Main function:** automatic hot/warm/cold slot switching with RAM/SSD budgets, LRU, TTL and archive-on-shutdown.
 - **Reuse unit:** the engine's checkpoint (see [Core design](#23-reuse-granularity-checkpoints)).
 - **Runtime:** one Python 3.8+ file, standard library only.
 - **Engine:** Strata 0.2.31 (full three-tier logic); `llama-server` legacy path and batch slots are secondary/experimental.
+- **What it does not do:** no concurrency acceleration. Batch slots were tried on this hardware and were slower than one slot; the root cause and numbers are in section 6 and [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md).
 
 ## 1. Overview
 
-A home server has limited VRAM. Running a batching engine to hold several sequences in VRAM multiplies KV memory and shrinks the context window that still fits. This proxy takes the opposite trade: the engine serves one sequence at a time at full speed with the whole context window in VRAM, and concurrency is handled at the session level. A conversation that is not generating occupies no GPU; its KV cache waits in RAM (or SSD) as a slot and is restored when needed.
+A home server has limited VRAM. Running a batching engine to hold several sequences in VRAM multiplies KV memory and shrinks the context window that still fits. This proxy takes the opposite trade: the engine serves one sequence at a time at full speed with the whole context window in VRAM, and concurrency is handled at the session level — a conversation that is not generating occupies no GPU; its KV cache waits in RAM (or SSD) as a slot and is restored when needed.
 
-Multi-agent work is the normal case in practice: several agents take different roles and viewpoints, each with its own system prompt, tool history and context, so their prompts share little or no prefix and the model ends up serving several unrelated conversations. The direct answer is to run them concurrently, but that is expensive on local hardware: N hot sequences multiply KV memory (a 1M-token FP16 KV is ~24 GB of host RAM here), and on our two V100 16GB cards with the current batching implementation, the batch path measured slower than one full-speed stream (two concurrent streams 97–114 tok/s combined vs 127–133 tok/s on a single slot; cold prefill 745–796 vs 1358–1587 tok/s, section 6) — a result of this hardware and our patch, not a claim that batching cannot be tuned further.
-
-What makes the single-hot-slot trade workable is where an agent's time actually goes: decode and prefill are only part of a sub-agent's wall time; much of the rest is waiting for a tool call to return. During that wait the engine is free, and requests from other agents are queued or arriving, so it runs their prefill/decode instead of idling — one hot slot swaps between conversations (save ≈0.3 s, restore ≈0.2 s), the agents' tool waits overlap the GPU work, and the card stays busy across agents. This interleaving is quantifiable: GPU duty cycle over the agent session, and the share of tool-wait time covered by another agent's inference.
+**Scope.** The proxy extends the engine's own session cache; it does not replace it. With `--prompt-cache 24 --conversation-cache-mib 32000`, Strata already keeps checkpoints for up to 24 sessions in host RAM: while the live set fits there, a direct connection hits and is ≈0.3 s/request faster than the proxy (3 sessions × 3 rounds, ≈2.3K tokens each: direct rounds 2–3 0.24–0.37 s/request vs 0.56–0.86 s/request through the proxy). The proxy's gain appears when a conversation is **not** in the engine cache — more live sessions than it holds, an engine/proxy restart, or a slot archived to SSD — where a slot restore (0.4–0.7 s) replaces a cold prefill (4–6 s). Measured: 28 sessions × 2 rounds, ≈4.1K tokens each — direct 171.2 s, via proxy 103.9 s (1.65×), round 2 = 5.1× (see [Where the gain shows up](#where-the-gain-shows-up)).
 
 ### Core idea and design contributions
 
@@ -26,9 +26,9 @@ What makes the single-hot-slot trade workable is where an agent's time actually 
 | External three-tier slot manager | Single-file proxy over the engine's HTTP session save/restore API: automatic switch on request, idle save, memory-aware warm budget, archive-on-stop SSD policy, model-fingerprint + session/prefix keying, similarity fallback | Tiered KV caching and prefix reuse exist inside paged engines (vLLM APC, SGLang HiCache, LMCache) or as manual slot APIs (llama.cpp); this makes three-tier switching automatic and external for a non-paged single-session engine, with no engine internals on the main path |
 | Checkpoint-granular reuse model | Explicit account of what a slot can reuse: the engine's checkpoint (recurrent-state snapshot + positional KV), one per saved slot; the match ratio only picks the slot, never the reused amount; compaction tuning with `--prompt-cache 24 --prompt-cache-spread` | Turns a hidden engine constraint into an operating model with measured consequences (614 s → 10 s-class on compaction) and explains why token/block-level reuse requires engine changes |
 | Cross-layout slot portability | Patch `0001`: merge per-stage session images on the host and re-slice them for the running GPU layout, so single-GPU and layer-split presets share one slot pool | Lets a machine that switches presets keep parked conversations usable instead of invalidating them |
-| Measured characterization and negative result | Home-server numbers (restore vs prefill, slot sizes, warm capacity) and a documented batch-slot attempt with a cost breakdown (per-window overhead, VRAM split, host RAM) | Gives reproducible data and records what did not work, so the same path need not be repeated blindly |
+| Measured characterization and negative result | Home-server numbers (restore vs prefill, slot sizes, warm capacity, where the gain ends), and a documented batch-slot attempt with a root-cause breakdown (dual-card and single-card control: per-window fixed cost, second hot slot squeezing the expert cache, host RAM) | Gives reproducible data and records what did not work, so the same path need not be repeated blindly |
 
-**Positioning.** The project does not claim a new KV algorithm or a new cache data structure. Its contribution is the system design and implementation above: making tiered, checkpoint-granular session slots work as a lightweight external layer for a single-session local engine, with the trade-offs measured and written down. Related approaches (vLLM automatic prefix caching, SGLang HiCache, LMCache, llama.cpp `--cache-ram` and slot save/restore) are credited in section 7.
+**Positioning.** The project claims neither a new KV algorithm, nor a new cache data structure, nor a concurrency advantage — concurrency measured as a negative result on this hardware (section 6). Its contribution is the design and implementation above: when the live working set exceeds what a single-session local engine caches itself, tiered checkpoint-granular session slots hold those conversations and skip the re-prefill, with the trade-offs, boundaries and dead ends measured and written down. Related approaches (vLLM automatic prefix caching, SGLang HiCache, LMCache, llama.cpp `--cache-ram` and slot save/restore) are credited in section 7.
 
 ### Request flow
 
@@ -251,9 +251,20 @@ The proxy does not replace the engine's own prompt cache: with `--prompt-cache 2
 
 So the gain is specific, not universal: resuming a conversation that is not among the engine's live checkpoints (working set larger than `--prompt-cache`, engine/proxy restart, or a slot archived to SSD) drops from a full prefill of ~4–6 s to a restore of 0.4–0.7 s, roughly an order of magnitude. When the active set fits in the engine's own cache, the engine already serves the hit and the proxy only adds ≈0.3 s per switch.
 
-#### Why not parallel streams (concurrency contrast)
+#### Concurrency (batch slots): a negative result
 
-True concurrency was tried as batch slots (`patches/0002`, `"parallel": 2`, `--batch-mtp`): on these two V100 16GB cards, two concurrent requests reached 97–114 tok/s combined, below the 127–133 tok/s of one request on the default single slot, with cold prefill falling from 1358–1587 to 745–796 tok/s and ≈48 GB more host RAM (section 6). Because parallel streams did not raise total throughput on this hardware, this repository keeps one full-speed session and swaps KV slots instead of running several slower batch slots. This is a trade-off observed with our patch on this machine, not a claim that batching cannot be improved: the batch path is experimental and likely still has optimization room in scheduling and window handling — we have not separated the cost of our patch/proxy from that of the engine's batch scheduler.
+True concurrency was tried as batch slots and lost to a single slot on both V100 16GB cards here:
+
+| Setup | Single-stream decode (tok/s) | Two streams combined (tok/s) | Cold prefill (tok/s) |
+|---|---:|---:|---:|
+| Dual-card single slot (current) | 127–133 | — (serial) | 1358–1587 (15.6K) |
+| Dual-card batch slots N=2 (`"parallel": 2`, `--batch-mtp`, `patches/0002`) | 70–78 | 97–114 | 745–796 (15.6K) |
+| Single-card plan 2 (single slot, `--gpu 1`) | 89.1 | — (serial) | — |
+| Single-card plan 2 + `--batch 2` (control) | 46.2 | 58.7 | 360 (15.8K cold) |
+
+The single-card row is plan 2's config unchanged plus `--batch 2 --batch-mtp --batch-groups 1`: expert cache fell from 1947 slots to 963, 93.8% of routed entries went to CPU (`CPU experts` 20.7 ms/window of 29.5 ms), and the prompt chunk dropped from 4096 to 512; under two concurrent streams the engine log shows no 2-row batch window at all — the two requests were time-sliced (11.2 and 47.5 tok/s). On two cards the extra costs are 9–12 ms of fixed per-window overhead (commit + emit + adapt wait) not overlapped with compute, and 3.95 GiB of VRAM for the second hot slot, which cut the expert cache from 3276 to 2599 slots (CUDA0) and KV VRAM hits from 99.6–99.8% to ~80%.
+
+Conclusion: on these two 16GB cards the second 1M hot slot costs more (3.95 GiB VRAM, 20 GB host RAM per slot) than concurrency returns; the repository therefore keeps one full-speed hot slot and swaps KV slots between conversations instead of offering concurrency acceleration. Full data: section 6 and [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md).
 
 ### Compatibility
 
@@ -278,7 +289,7 @@ True concurrency was tried as batch slots (`patches/0002`, `"parallel": 2`, `--b
 
 ### Batch (parallel) slots — experimental, not default (2026-12-21)
 
-We tried `"parallel": 2` on two V100 16GB cards (`--batch-mtp --batch-groups 1`) with one hot session per slot (`patches/0002`, `id_slot`). Correctness worked: two 300-token generations ran at once in 6.9 s total, a third request queued ≈5.5 s, an evicted slot saved to warm (≈0.4 s) and restored with `cache_n 914` (162 ms prefill), and slot files stayed interchangeable with the single-slot layout. Throughput did not meet expectations: single-request decode ≈70–78 tok/s (vs ≈127–133 single-slot), two concurrent requests ≈97–114 tok/s total, cold 15.6K prefill ≈745–796 tok/s (vs ≈1358–1587), host RAM +~48 GB. We have not established whether this is our patch/proxy handling or the engine batch scheduler's own per-window cost; engine logs suggest the latter is at least part of it. The proxy keeps per-slot save/restore support, but the default remains a single slot. On this hardware two concurrent streams together (97–114 tok/s) did not exceed one single-slot stream (127–133 tok/s); whether that is inherent to the batch path or still tunable is not settled. Full numbers and candidate causes: [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md).
+We tried `"parallel": 2` on two V100 16GB cards (`--batch-mtp --batch-groups 1`) with one hot session per slot (`patches/0002`, `id_slot`). Correctness worked: two 300-token generations ran at once in 6.9 s total, a third request queued ≈5.5 s, an evicted slot saved to warm (≈0.4 s) and restored with `cache_n 914` (162 ms prefill), and slot files stayed interchangeable with the single-slot layout. Throughput did not meet expectations: single-request decode ≈70–78 tok/s (vs ≈127–133 single-slot), two concurrent requests ≈97–114 tok/s total, cold 15.6K prefill ≈745–796 tok/s (vs ≈1358–1587), host RAM +~48 GB. A single-card control (plan 2's config unchanged plus `--batch 2 --batch-mtp --batch-groups 1`) separated the causes: single-stream decode 46.2 (vs 89.1), 15.8K cold prefill 360 (vs 2751 dual-card single slot), two concurrent streams 58.7 combined, expert cache 1947 → 963 slots, 93.8% of routed entries to CPU, prompt chunk 4096 → 512. Together with the dual-card logs, the dominant terms are the second hot slot's VRAM/host-RAM cost squeezing the expert cache and prefill buffers, plus 9–12 ms/window of fixed overhead in the batch path's single-stream baseline; the patch and proxy are not in the decode path. The proxy keeps per-slot save/restore support, but the default remains a single slot. Full numbers: [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md).
 
 ### llama.cpp legacy path (2026-12-21)
 
@@ -330,3 +341,12 @@ The two Q4 rows were measured earlier with a shorter harness (1 warm + 3 runs, 7
 | Request | `chat_template_kwargs.enable_thinking=false`, temperature 0, `max_tokens` 16, non-streaming; wall clock measured at the client |
 | Isolation | baseline and proxy use different prompt prefix tags, so engine-side in-memory checkpoints do not leak between the two runs |
 | Slot file sizes | 4.1K tokens → 230,818,728 B; 18.2K tokens → 367,682,112 B |
+
+### A.4 Batch-slot controls (same machine, model and measurement)
+
+| Setup | Single-stream decode (tok/s) | Two streams combined (tok/s) | Cold prefill (tok/s) | Expert cache | Notes |
+|---|---:|---:|---:|---|---|
+| Dual-card single slot (current `qwen4`) | 163.0 (7.2K bench) | — (serial) | 1528.5 (7.2K) / 2751 (15.6K) | 3276 / 10.20 GiB | production config |
+| Dual-card batch slots `"parallel": 2` | 70–78 | 97–114 | 745–796 (15.6K) | 2599 (CUDA0) / 8.09 GiB | `patches/0002`; host RAM +48 GB |
+| Single-card plan 2 `qwen4-single` | 89.1 | — (serial) | 1106.1 (7.2K) | 1947 / 6.06 GiB | `--gpu 1` |
+| Single-card batch slots (plan 2 + `--batch 2`) | 46.2 (runs 46.2/46.2/45.7) | 58.7 (11.2 + 47.5) | 304.2 (7.2K) / 360 (15.8K cold) | 963 / 3.00 GiB | control; chunk 4096 → 512, 93.8% routed to CPU |
