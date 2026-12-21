@@ -156,11 +156,18 @@ folder and lose the memory headroom guard; not tested there.
 | Item | Status |
 |---|---|
 | Engine version | Built and tested only on Strata 0.2.31 (engine 0.1.74), Linux, CUDA. Session save/restore is the engine's own feature; the proxy only calls its HTTP API. |
-| Two-GPU layer split | Saving/restoring sessions under layer split on our box relies on an engine change of ours from 12-20 (session file format v2, per-stage images); stock Strata may not save/restore cleanly under `--layer-split`. |
+| Two-GPU modes | Both dual-card modes work and were tested: layer split (`--layer-split`) and peer (the second card caches expert weights only; the whole K/V stays on the main card). Dual-card session files are format v2 (per-stage images), an engine change of ours from 12-20; make sure your Strata build has it. |
 | Single ↔ two-GPU restores | Needs `patches/0001-cross-topology-session-reshape.patch` (made against 0.2.31 sources; newer versions may need a rebase). |
 | Cross-slot reuse | Checkpoint-based; a saved slot carries one checkpoint (see "Pitfalls"). |
 | Rejected presets | `args` containing `--batch` / `--parallel` / `--slots` (parallel/batch slots), no `slot_save_path`, or a model name starting with `hy4-flash`. |
-| `llama-server` | Legacy path only (one hot slot + manual save/restore + cold LRU); the three tiers are not wired to it. |
+| `llama-server` | Legacy path works (tested with `llama-server` + a 0.5B model): one hot slot + save/restore via `--slot-save-path` + LRU over saved slot files. No WARM tier (saved slots go straight to disk); the three tiers are not wired to it. |
+
+**Tested against llama.cpp (2026-12-21).** With an off-the-shelf `llama-server` (CPU, 0.5B
+model, its own ports 18000 / 18081 and a scratch directory — the live config was not touched),
+four requests: switching agent saved the slot (≈18 MB / 1498 tokens); switching back restored
+it in 0.07 s with 1496 tokens cached (cold start was 2.68 s); the same agent again was a hot hit
+in 0.05 s. So swapping instead of re-prefilling holds on llama.cpp too — slots simply land in
+`--slot-save-path`, with no `/dev/shm` warm tier and no archive step.
 
 **Local conventions to edit for your setup** (all in `kvslot_proxy.py`, small changes):
 
@@ -230,9 +237,12 @@ flowchart TB
 
 - The server has two GPUs. Larger presets split the model across both (`--layer-split`); smaller
   ones (or when one GPU is needed elsewhere) run on one card.
+- There is also a peer mode: the second card caches expert weights only and the whole K/V stays
+  on the main card, so its layout matches single-GPU and peer slots are interchangeable with
+  single-GPU slots without the patch. Only single-GPU ↔ layer-split changes the layout.
 - The engine writes the GPU layout into the session file and refuses a restore whose layout
-  differs. Because the same machine switches presets, a slot saved under one layout was unusable
-  under the other.
+  differs. Because the same machine switches presets (single GPU ↔ layer split), a slot saved
+  under one layout was unusable under the other.
 - `patches/0001-cross-topology-session-reshape.patch` merges the per-stage pieces on the host
   and re-slices them for the layout that is actually running, so single-GPU and two-GPU slots
   are interchangeable. The proxy is layout-agnostic; the patch is only needed for cross-layout
@@ -253,7 +263,7 @@ flowchart TB
 ## Measured results
 
 Not a benchmark — what was measured on the machine described above (Strata, FP16 KV, no
-quantised KV).
+quantised KV, unless noted).
 
 | What | Result |
 |---|---|
@@ -265,6 +275,7 @@ quantised KV).
 | 650K-token session, compaction pass, default 6 checkpoints | 10,137 tokens reused, 642,391 re-read (614 s) |
 | 390K-token session, compaction pass hitting a live checkpoint | 389,532 tokens reused, 149 re-read (10 s) |
 | Warm tier capacity | 40 GiB budget on a 125 GB box — dozens of long-context slots in `/dev/shm` |
+| llama.cpp legacy path (CPU, 0.5B, isolated test) | cold start 2.68 s → restore 0.07 s, hot hit 0.05 s (1496 / 1497 tokens cached) |
 
 ## Endpoints
 
