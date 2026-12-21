@@ -26,20 +26,20 @@ A lightweight proxy that manages KV-cache slots in three tiers — hot (VRAM) / 
 
 Keep the engine single-session, full-speed, with the whole context resident in VRAM; treat each conversation's KV cache as a swappable slot; manage three storage tiers (VRAM / RAM / SSD) outside the engine so that switching conversations costs a slot restore (~0.7 s) instead of a prefill (~6.4 s).
 
-### 1.3 Design contributions
+### 1.3 Compared with existing approaches
 
-| Contribution | What it is | Why it is different |
+| Topic | Existing approaches | This project |
 |---|---|---|
-| External three-tier slot manager | Single-file proxy over the engine's HTTP session save/restore API: automatic switch on request, idle save, memory-aware warm budget, archive-on-stop SSD policy, model-fingerprint + session id / stable prefix keying, similarity fallback | Tiered KV caching and prefix reuse already exist inside paged engines (vLLM APC, SGLang HiCache, LMCache) or as manual slot APIs (llama.cpp); this makes three-tier switching automatic and external for a non-paged single-session engine, with no engine internals on the main path |
-| Checkpoint-granular reuse model | An explicit account of what a slot can reuse: the engine's checkpoint (recurrent-state snapshot + positional KV), one per saved slot; the match ratio only picks the slot and never the reused amount; compaction tuned with `--prompt-cache 24 --prompt-cache-spread` | Turns a hidden engine constraint into an operating model with measured consequences (614 s → 10 s-class on compaction) and explains why token/block-level reuse requires engine changes |
-| Cross-layout slot portability | Patch `0001`: merges per-stage session images on the host and re-slices them for the running GPU layout, so single-GPU and layer-split presets share one slot pool | Lets a machine that switches presets keep parked conversations usable instead of invalidating them |
-| Measured characterization and negative result | Home-server numbers (restore vs prefill, slot sizes, warm capacity, where the gain ends) and a documented batch-slot attempt with a root-cause breakdown (dual-card and single-card control: per-window fixed cost, second hot slot squeezing the expert cache, host RAM) | Gives reproducible data and records what did not work, so the same path need not be repeated blindly |
+| Tiered KV caching | vLLM APC, SGLang HiCache and LMCache tier KV / reuse prefixes inside a paged engine; llama.cpp offers manual slot save/restore (`--cache-ram`, `--slot-save-path`) | A single-file proxy outside a non-paged single-session engine that switches hot / warm / cold automatically; engine internals and main path unchanged |
+| Reuse granularity | vLLM reuses whole blocks (16 tokens by default, keyed by parent-block hash); block-level or radix sharing needs the engine's paged allocator | The engine's checkpoint (recurrent-state snapshot + positional KV), one per slot; the match ratio only picks the slot, not how much is reused (see 2.3) |
+| Cross-GPU layouts | Session files are tied to the layout that wrote them; a preset switch re-prefills | Patch `0001` merges per-stage images on the host and re-slices for the running layout, so single-card and layer-split share one slot pool |
+| Concurrency (batch slots) | A paged engine runs several sequences at once | Tried batch slots; on the two 16GB cards here they lose to one slot (see 5.3); default is one hot slot plus swapping |
 
 ### 1.4 Positioning
 
 - Does not claim: a new KV algorithm, a new cache data structure, or a concurrency advantage (the concurrency path is a negative result on this hardware; see 5.3).
 - Claims: when the live working set exceeds what a single-session local engine caches itself, a lightweight external layer holds those conversations and skips the re-prefill, with the trade-offs, boundaries and dead ends measured and written down.
-- Related work: vLLM automatic prefix caching, SGLang HiCache, LMCache, llama.cpp `--cache-ram` and slot save/restore (see section 8).
+- Related work: vLLM automatic prefix caching, SGLang HiCache, LMCache, llama.cpp `--cache-ram` and slot save/restore (comparison in 1.3, credits in section 8).
 
 ### 1.5 Request flow
 
