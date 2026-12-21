@@ -6,7 +6,7 @@ one automatically: **hot** in GPU memory, **warm** in RAM (`/dev/shm`), **cold**
 
 ## Background and design rationale
 
-This runs on a home server: Ubuntu, two V100 32GB GPUs, an old X99 board, 125 GB of cheap DDR3
+This runs on a home server: Ubuntu, two V100 16GB GPUs, an old X99 board, 125 GB of cheap DDR3
 RAM, one local model at a time under Strata 0.2.31. It serves an agent harness (long system
 prompt and tool definitions, conversations that grow to hundreds of thousands of tokens,
 occasional sub-agents and small side requests such as titles) plus a few smaller clients.
