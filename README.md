@@ -1,50 +1,141 @@
 # kvslot-proxy
 
-An OpenAI-compatible proxy in front of a local `llama-server` / [Strata](https://github.com/Niko1221/Strata)
-engine that keeps KV cache slots alive across requests, agents, model switches and restarts:
-**hot** in GPU memory, **warm** in RAM (`/dev/shm`), **cold** on SSD.
+An OpenAI-compatible proxy for a local `llama-server` / [Strata](https://github.com/Niko1221/Strata)
+engine that keeps the KV cache of past conversations as reusable **slots** and restores the right
+one automatically: **hot** in GPU memory, **warm** in RAM (`/dev/shm`), **cold** on SSD.
 
-> **Honest status first.** This is a hobby project. I am not a programmer; I described what I
-> wanted and an AI assistant wrote the code with me, through a lot of trial and error. The
-> README and code will be rough in places. It was tested on exactly one machine: a home server
-> (Ubuntu, two V100 32GB GPUs, an old X99 board, 125 GB RAM) running Strata 0.2.31. Nothing
-> here is production-ready.
+## Background and design rationale
 
-## The problem it tries to solve
+This runs on a home server: Ubuntu, two V100 32GB GPUs, an old X99 board, 125 GB of cheap DDR3
+RAM, one local model at a time under Strata 0.2.31. It serves an agent harness (long system
+prompt and tool definitions, conversations that grow to hundreds of thousands of tokens,
+occasional sub-agents and small side requests such as titles) plus a few smaller clients.
 
-When a local model serves several conversations / agents one at a time, every switch throws
-away the KV cache and the next request has to prefill the same prompt again. On my machine a
-10K-token prompt takes about 6 seconds to prefill; restoring a saved slot takes about 0.7 seconds.
-The engine (llama.cpp / Strata) can save and restore slots, but nothing decided *when* to save,
-*which* slot a new prompt matched, or *where* slots should live.
+On hardware like this you cannot have everything a datacenter serving stack has. Three things
+matter at once:
 
-This proxy adds that missing layer:
+- **a large context window** — agent sessions are long, and cutting them short costs quality;
+- **output speed** — a token stream has to stay usable for a person or an agent loop;
+- **the feel of concurrent conversations** — a main conversation, a sub-agent and a title
+  request arrive interleaved and should not wait for each other's prefill.
 
-- **HOT** — the engine's live session in GPU memory (one slot, requests are handled serially).
-- **WARM** — session files in `/dev/shm` (RAM). Slots stay here. They survive engine or proxy
-  restarts, and are lost on reboot.
-- **COLD** — session files on SSD. Survives reboot. Protected by a size budget, a slot count
-  and a TTL.
+A batching engine (vLLM and similar) gets concurrency by keeping several sequences in VRAM at
+once. That multiplies KV memory — the first resource to run out on this class of hardware — and
+shrinks the context window that still fits. This setup takes the other trade: the engine serves
+**one sequence at a time** at full speed with the whole context window in VRAM, and concurrency
+is handled at the session level instead. A conversation that is not generating is not using the
+GPU: its KV cache is parked as a slot in RAM (or on SSD) and comes back in 0.4–0.8 s for the
+slot sizes measured below when its next turn arrives. Agent traffic is naturally bursty — a model call, then tool
+execution or a user reply, then the next call — so swapping slots (~0.5–0.8 s) instead of
+re-prefilling (seconds to minutes) makes interleaved conversations feel close to a batching
+server, while the VRAM stays dedicated to one long context. The RAM tier is where an X99 box is
+especially good: DDR3 is very cheap, so a 125 GB machine can keep many long-context slots
+parked in `/dev/shm` — capacity that would be prohibitive as VRAM.
 
-What it does on its own:
+The engine itself can save a session to a file and restore it later, but it leaves the policy to
+the caller: nothing decides when to save, which saved session a new prompt should resume from, or
+where session files should live. Without that layer, every switch between conversations or
+agents — and every restart — drops the live KV cache and the next request prefills its whole
+prompt again (a 10K-token prompt takes about 6 seconds to prefill from scratch versus about 0.7
+seconds to restore a saved session; for a 650K-token conversation the gap is minutes). The proxy
+sits between the clients and the engine (clients only see an OpenAI endpoint) and adds that
+policy layer:
+
+- derives a key for every request: model fingerprint + an explicit session id if the client sends
+  one, otherwise the request's stable prefix (everything up to and including the first user
+  message);
+- saves the live session when it sits idle, when another session takes the slot, or on request;
+- picks the saved slot to restore for an incoming request (exact key first, otherwise prefix
+  similarity);
+- places session files in three tiers, each with its own budget and cleanup rules.
+
+### Tiers
+
+| Tier | Where | What it holds | Survives |
+|---|---|---|---|
+| **HOT** | GPU memory | the engine's live session (one slot; requests are handled serially) | nothing — replaced on a session switch, gone on restart |
+| **WARM** | RAM (`/dev/shm`, tmpfs) | saved session files | engine and proxy restarts; lost on reboot |
+| **COLD** | SSD | saved session files | reboot; bounded by size, slot count and TTL |
+
+Warm is where slots normally live. Nothing is written to the SSD while the service is running:
+warm slots are moved to cold once, by `POST /v1/slots/archive`, before the service stops or the
+machine shuts down (or earlier if the RAM budget is exceeded).
+
+## Card layouts: single GPU vs two-GPU layer split
+
+The server has two GPUs, and presets use them in two different ways:
+
+- **two-card layout**: the model is split across both GPUs (`--layer-split`), used for the larger
+  models and long contexts;
+- **single-card layout**: the model fits on one GPU, used for smaller models or when one GPU is
+  needed for something else.
+
+The engine writes the GPU layout into every saved session file and refuses to restore a file
+whose layout does not match the running process. Because the same machine switches between
+presets (and the same model can be run either way), a slot saved under one layout was unusable
+under the other. `patches/0001-cross-topology-session-reshape.patch` changes the engine so that
+on restore it merges the per-stage pieces on the host and re-slices them for the layout that is
+actually running; a session saved on one GPU can then be restored on two GPUs and vice versa.
+The proxy itself does not care about the layout — the patch is only needed for that cross-layout
+restore (the "two-card → single-card" rows in the numbers below).
+
+## What it does on its own
 
 | Situation | What happens |
 |---|---|
-| A request arrives | Exact match on `model fingerprint + stable prefix`; otherwise the best warm/cold slot with ≥65% longest-common-prefix similarity is restored, and the engine only prefills the tail. |
+| A request arrives | Exact match on model fingerprint + key (session id or stable prefix); otherwise the best warm/cold slot with ≥65% longest-common-prefix similarity is restored. |
 | The hot session is idle for 120 s | It is saved into WARM automatically. |
-| The service stops / the machine shuts down | One call to `POST /v1/slots/archive` saves the hot slot and moves all warm slots to COLD. **Nothing is written to the SSD during normal running** — warm slots stay in RAM, so the SSD is not worn down. |
+| The service stops / the machine shuts down | `POST /v1/slots/archive` saves the hot slot, then moves every warm slot to COLD. |
 | The warm RAM budget is exceeded | Least-recently-used warm slots move to COLD. |
-| You switch model / preset | Slots are kept per model fingerprint, so the other model's cache never gets mixed in. |
+| Another session takes the hot slot | The previous session is saved into WARM first (switch), then the best matching slot is restored. |
+| You switch model / preset | Slots are kept per model fingerprint, so another model's cache is never restored. |
+
+## Matching, restore, and what "reuse" actually means
+
+Matching is a char-level longest-common-prefix test against a text snapshot of the saved prompt:
+
+- exact key match wins outright (similarity 1.0);
+- otherwise warm/cold slots of the same model fingerprint are compared: `lcp_chars(snapshot, new
+  prompt) / len(new prompt)` must be at least `KV_MATCH_RATIO` (0.65), and the prompt must be at
+  least `KV_MIN_MATCH_CHARS` (512) characters long; the highest ratio wins.
+
+A matched slot is restored through the engine's session file, and **what a restore can reuse is
+limited by checkpoints, not by the 65% threshold**:
+
+- The engine's state has a positional part (attention KV, per token position) and a recurrent
+  part (recurrence and convolution history that describes "everything so far" and cannot be
+  rewound). A checkpoint is a copy of the recurrent part — about 118 MB of host RAM each.
+- Checkpoints are written only at boundaries while the prompt is read (the end of the system
+  prompt / tool block, turn boundaries, and every `--prompt-cache-every` tokens). A restore can
+  only resume from a checkpoint that is a prefix of the new prompt. Everything after that
+  checkpoint is re-read even though its positional KV is still in the file.
+- A saved session file carries **one** checkpoint (the deepest one). So a cross-slot restore is
+  either an exact continuation or it falls back to that single checkpoint; if the file's
+  checkpoint lies past the point where the new prompt diverges, the engine reuses nothing.
+  Measured here: slots matched at 74% and 70% still restored with `0 reused`.
+- Within a live session, the number of checkpoints the engine keeps is `--prompt-cache N`
+  (default 6), evicted LRU by default. In a long conversation the middle checkpoints are
+  evicted, so a request that rewrites the history N tokens back — a compaction pass, for example
+  — finds no checkpoint at or before its end, falls back to the root checkpoint, and re-reads
+  almost the whole conversation. For sessions that are compacted or rewritten, start the engine
+  with `--prompt-cache 24 --prompt-cache-spread`: it keeps checkpoints spread back from the end
+  of the conversation (dense near it, thinner further back), so rewinding N tokens re-reads about
+  N instead of the whole thing. Each checkpoint costs ~118 MB of host RAM; this affects only
+  host memory and GPU-to-host copies, not model throughput.
+
+Lowering `KV_MATCH_RATIO` does not work around this — it only changes which slot is picked, not
+how much of it can be reused.
 
 ## Quick start
 
-Requirements: Python 3.8+ (standard library only), an engine that supports session save/restore.
-For the tier logic: Strata (see "Scope" below for llama.cpp).
+Requirements: Python 3.8+ (standard library only) and an engine that supports session
+save/restore. The three-tier logic runs with Strata; see "Scope" for `llama-server`.
 
-1. Start your engine with its session save directory pointing at the warm directory
-   (for Strata, `slot_save_path` in its config; for llama.cpp, `--slot-save-path`).
-2. Create `agents.json` (see `examples/agents.json.example`). An `agent` is just a name with a
-   system prompt; it is what the proxy keys slots on when no explicit session id is given.
+1. Start the engine with its session save directory pointing at the warm directory (for Strata,
+   `slot_save_path` in its config; for `llama-server`, `--slot-save-path`).
+2. Create `agents.json` (format in `examples/agents.json.example`). An `agent` is a name with a
+   system prompt; if the request has no system message, the agent's system prompt is prepended
+   (and therefore becomes part of the stable prefix the slot is keyed on).
 3. Start the proxy:
 
 ```bash
@@ -54,7 +145,9 @@ UPSTREAM_KIND=strata \
 python3 kvslot_proxy.py
 ```
 
-4. Call it like any OpenAI endpoint, with two optional extra fields:
+4. Call it like any OpenAI endpoint. Two optional extra body fields: `agent` and `thinking`;
+   a session id can be given as body field `session` / `conversation_id` or header
+   `x-kvslot-session`:
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -71,11 +164,11 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 |---|---|---|
 | GET | `/health` | liveness |
 | GET | `/v1/models` | upstream model list + slot summary |
-| POST | `/v1/chat/completions` | proxy to upstream; accepts extra fields `agent`, `thinking`; or header `x-kvslot-session` / body `session` |
-| GET | `/v1/slots` | registry: hot / warm / cold slots, sizes, hits, budgets |
+| POST | `/v1/chat/completions` | proxy to upstream; extra fields `agent`, `thinking`, `session`; header `x-kvslot-session` |
+| GET | `/v1/slots` | registry: hot / warm / cold slots, sizes, hits, budgets (metadata only; does not block behind a long request) |
 | POST | `/v1/slots/presave` | save the hot slot into WARM now |
-| POST | `/v1/slots/archive` | save hot slot, then move all WARM slots to COLD (for stop / shutdown) |
-| POST | `/v1/slots/evict` | save hot slot, then evict COLD by LRU |
+| POST | `/v1/slots/archive` | save the hot slot, then move all WARM slots to COLD (for stop / shutdown) |
+| POST | `/v1/slots/evict` | save the hot slot, then evict COLD by LRU |
 
 ### Environment variables
 
@@ -89,6 +182,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | `KV_PRESET_FILE` | `<KV_MODELS_DIR>/.model` | file containing the current preset name |
 | `KV_SHM_DIR` | `/dev/shm/kvslots` | WARM directory |
 | `KV_COLD_DIR` | `<KV_MODELS_DIR>/slots-ssd` | COLD directory |
+| `KV_REGISTRY` | `<KV_MODELS_DIR>/kvslot/strata-registry.json` | slot registry |
+| `KV_SNAP_DIR` | `<KV_MODELS_DIR>/kvslot/snaps` | prompt snapshots used for similarity matching |
 | `KV_IDLE_SAVE_SEC` | `120` | idle seconds before the hot slot is saved to WARM |
 | `KV_WARM_IDLE_DEMOTE_SEC` | `0` | 0 = never demote a warm slot to SSD just for being idle |
 | `KV_WARM_MAX_BYTES` | `40 GiB` | WARM RAM budget (also capped by `MemAvailable - reserve`) |
@@ -99,35 +194,44 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | `KV_COLD_DISK_RESERVE` | `40 GiB` | free disk space kept free |
 | `KV_MATCH_RATIO` | `0.65` | minimum prefix similarity to reuse a slot |
 | `KV_MIN_MATCH_CHARS` | `512` | shorter prompts are never matched |
+| `KV_MAINT_TICK` | `10` | maintenance loop interval (seconds) |
+| `SLOT_DIR` / `MIN_COLD_TOKENS` / `MAX_COLD_BYTES` / `MAX_COLD_SLOTS` / `MODEL_KEY_EXTRA` / `PROXY_LOG` | — | older llama.cpp-path settings |
 
 Preset names and their config paths live in `PRESET_CFG` near the top of the "strata smart KV
 tiers" section; edit them to match your setup.
 
-## Numbers from my machine
+## Measured numbers
 
-Not a benchmark — just what I measured on the machine described above (Strata, FP16 KV, no
-quantised KV). Prompt ~10K tokens:
+Not a benchmark — what was measured on the machine described above (Strata, FP16 KV, no
+quantised KV). Prompt ~10K tokens unless noted:
 
 | Case | Result |
 |---|---|
 | Cold prefill (no cache) | about 6.4 s |
-| Restore saved slot, two-card → single-card | restore 0.71 s, whole request 1.3 s |
-| Restore saved slot, single-card → two-card | restore 0.67 s, whole request 1.6 s |
+| Restore saved slot, two-card save → single-card restore (needs the patch) | restore 0.71 s, whole request 1.3 s |
+| Restore saved slot, single-card save → two-card restore (needs the patch) | restore 0.67 s, whole request 1.6 s |
 | ~1.4K-token prompts | restore 0.4–0.5 s |
 | Session file size for 10K tokens | about 372 MB |
+| 650K-token conversation, compaction pass, default 6 checkpoints | 10,137 tokens reused, 642,391 re-read (~10 min) |
+| 390K-token conversation, compaction pass hitting a live checkpoint | 389,532 tokens reused, 149 re-read (10 s) |
 
-## Scope — what works and what does not
+## Scope and known limits
 
 - **The three-tier logic (WARM / COLD / archive / similarity matching) currently runs only when
   the upstream is Strata.** With `llama-server` the proxy falls back to a simpler path: one hot
-  slot plus manual save/restore through llama.cpp's `/slots/:id?action=save|restore|erase`,
-  with a cold LRU. I would like to bring the tiers to llama.cpp too; it is not done yet.
-- **One hot slot, serial requests.** It is built for one person (or one agent harness) talking
-  to one model at a time.
-- **Cross-layout reuse** (a session saved on one card layout restored on another) needs the
-  engine patch in `patches/`; stock Strata does not have it yet. I have not submitted it
-  upstream; if an issue or PR is opened, the link will be added here.
-- **Strata only, Linux, CUDA build.** The patch base is Strata 0.2.31 (engine 0.1.74).
+  slot plus manual save/restore through llama.cpp's `/slots/:id?action=save|restore|erase`, with
+  a cold LRU. Bringing the tiers to llama.cpp is not done yet.
+- **One hot slot, serial requests.** Built for one person (or one agent harness) talking to one
+  model at a time.
+- **Cross-layout restore** (a session saved on one GPU layout restored on another) needs the
+  engine patch in `patches/`; stock Strata does not have it. Not submitted upstream; if an issue
+  or PR is opened, the link will be added here.
+- **Restore is checkpoint-based.** A saved slot carries one checkpoint; a matched slot can
+  therefore reuse nothing if that checkpoint is past the divergence point, and a live session
+  only benefits from the checkpoints it still keeps (`--prompt-cache`, `--prompt-cache-spread`).
+  See "Matching, restore, and what reuse actually means".
+- **Strata only, Linux, CUDA build.** The patch base is Strata 0.2.31 (engine 0.1.74). Tested on
+  one machine; not production software.
 
 ## Patches
 
