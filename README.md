@@ -15,6 +15,7 @@ English | [中文](README.zh-CN.md)
 | **What it does** | Saves the live KV cache when a conversation goes idle or is replaced, restores the best-matching saved slot for the next request, and manages **hot (VRAM) / warm (RAM) / cold (SSD)** tiers with budgets and cleanup. |
 | **Why it exists** | A home server cannot afford batching-engine concurrency in VRAM. Swapping slots at the session level gives the feel of concurrency while VRAM stays dedicated to one long context — and cheap DDR3 keeps dozens of long-context slots in RAM. |
 | **Built and tested on** | Ubuntu, 2× V100 16GB, X99 board, 125 GB DDR3, Strata 0.2.31. One machine; not production software. |
+| **Works with** | **Strata** (0.2.31, Linux/CUDA): full three-tier behaviour; single-GPU, layer-split and peer layouts all supported. **llama.cpp `llama-server`**: legacy path tested and working (one hot slot + save/restore to slot files on disk, no warm tier). |
 
 **Headline numbers** (measured there; ~10K-token prompt unless noted):
 
