@@ -157,9 +157,9 @@ Consequences:
 
 - Strata is called through its HTTP session save/restore API; the proxy reads only a few fields from the preset JSON: `args` (parallel flags, model name), `slot_save_path`, `api_key`, `model_name`.
 - The engine's actual slot directory is read from the trailing `slot save/restore on: <dir>` line in `<config dir>/logs/serve-8081.log`, because it can differ from the configured `slot_save_path`. The log filename is hard-coded; edit `_engine_logged_slot_dir()` or keep the configured path accurate if your launcher names it differently.
-- `PRESET_CFG` maps preset names to config files under `KV_MODELS_DIR`; `KV_PRESET_FILE` (default `~/models/.model`) holds the current preset name (falls back to `qwen4` if missing). If your switching script does not write it, set the env var or change the default.
+- `PRESET_CFG` maps preset names to config files under `KV_MODELS_DIR`; `KV_PRESET_FILE` (default `~/models/.model`) holds the current preset name (falls back to the built-in default preset name if missing). If your switching script does not write it, set the env var or change the default.
 - Set `UPSTREAM_KIND=strata` and `UPSTREAM_PORT=...` explicitly to skip auto-detection.
-- Presets are rejected when they have no `slot_save_path`, a model name starting with `hy4-flash`, or parallel/batch flags on an engine without the batch-slot patch.
+- Presets are rejected when they have no `slot_save_path`, a model from a family known not to support session files (matched by name prefix in the proxy), or parallel/batch flags on an engine without the batch-slot patch.
 
 ### 3.4 GPU layouts
 
@@ -283,10 +283,10 @@ True concurrency was tried as batch slots and lost to a single slot on both V100
 
 | Setup | Single-stream decode (tok/s) | Two streams combined (tok/s) | Cold prefill (tok/s) | Expert cache | Notes |
 |---|---:|---:|---:|---|---|
-| Dual-card single slot (current `qwen4`) | 127–133 | — (serial) | 1358–1587 (15.6K) | 3276 / 10.20 GiB | production config; 7.2K bench 163.0 / 1528.5 |
+| Dual-card single slot (Plan 1) | 127–133 | — (serial) | 1358–1587 (15.6K) | 3276 / 10.20 GiB | reference config; 7.2K bench 163.0 / 1528.5 |
 | Dual-card batch slots N=2 (`"parallel": 2`, `--batch-mtp`, `patches/0002`) | 70–78 | 97–114 | 745–796 (15.6K) | 2599 (CUDA0) / 8.09 GiB | host RAM +48 GB |
-| Single-card plan 2 `qwen4-single` (`--gpu 1`) | 89.1 | — (serial) | 1106.1 (7.2K) | 1947 / 6.06 GiB | control baseline |
-| Single-card plan 2 + `--batch 2` (control) | 46.2 | 58.7 | 304.2 (7.2K) / 360 (15.8K cold) | 963 / 3.00 GiB | only added `--batch 2 --batch-mtp --batch-groups 1`; chunk 4096 → 512, 93.8% of routes to CPU |
+| Single-card Plan 2 (`--gpu 1`) | 89.1 | — (serial) | 1106.1 (7.2K) | 1947 / 6.06 GiB | control baseline |
+| Single-card Plan 2 + `--batch 2` (control) | 46.2 | 58.7 | 304.2 (7.2K) / 360 (15.8K cold) | 963 / 3.00 GiB | only added `--batch 2 --batch-mtp --batch-groups 1`; chunk 4096 → 512, 93.8% of routes to CPU |
 
 Key points:
 
@@ -326,30 +326,30 @@ Tested with an off-the-shelf `llama-server` (CPU, 0.5B model, isolated ports 180
 
 ## Appendix A. Reference setup
 
-### A.1 Machine, engine and current architecture
+### A.1 Machine, engine and deployment
 
 | Item | Value |
 |---|---|
 | CPU / RAM | Intel Xeon E5-2686 v4 (18 cores / 36 threads); 125 GB; `/dev/shm` 63 GB |
 | GPUs | 2× Tesla V100-SXM2-16GB, driver 580.196.07; NVLink reported inactive (layer split runs over PCIe) |
 | OS / CUDA | Ubuntu 24.04.5 LTS, kernel 6.8.0-155; nvcc 12.0 |
-| Engine | Strata 0.2.31 (engine 0.1.74), arch `qwen4exp_q4_lite` |
-| Current architecture | one hot session in VRAM; `kvslot-proxy` three-tier slots (HOT VRAM / WARM `/dev/shm/kvslots` / COLD `~/models/slots-ssd`); engine `--prompt-cache 24 --prompt-cache-spread` |
-| Model (current) | Qwen4-35B-A3B UD-Q8, model id `qwen4-35b-a3b-ud-q8` (trunk40 q8 + PLE q8 + expert-profile + MTP runtime) |
-| Engine flags (current) | `--max-context 1048576 --kv fp16 --kv-resident 20480 --prefill 2048 --prefill-pipe 1024 --pipeline-windows 2 --spec 4 --prompt-cache 24 --prompt-cache-spread --conversation-cache-mib 32000 --expert-cache auto --vram-reserve-mib 300 --ple-io ram --layer-split auto --vision` |
+| Engine | Strata 0.2.31 (engine 0.1.74) |
+| Deployment | one hot session in VRAM; `kvslot-proxy` three-tier slots (HOT VRAM / WARM `/dev/shm/kvslots` / COLD `~/models/slots-ssd`); engine `--prompt-cache 24 --prompt-cache-spread` |
+| Model (test machine) | 35B-A3B MoE, Q8 weights, 1M FP16 KV (with MTP draft head) |
+| Engine flags (test machine) | `--max-context 1048576 --kv fp16 --kv-resident 20480 --prefill 2048 --prefill-pipe 1024 --pipeline-windows 2 --spec 4 --prompt-cache 24 --prompt-cache-spread --conversation-cache-mib 32000 --expert-cache auto --vram-reserve-mib 300 --ple-io ram --layer-split auto --vision` |
 | Proxy flags | `UPSTREAM_PORT=8081`, `MIN_COLD_TOKENS=512`, WARM budget 40 GiB (reserve 8 GiB), idle save 120 s |
 
 ### A.2 Presets and measured speed
 
-Local figures: 7.2K-token prompt (random nonce), thinking on, 200 output tokens, temperature 0, 2 warm + 5 runs, median. Client figures (client chapter): 11,000-character real chapter over the network, 5 runs, median.
+Local figures: 7.2K-token prompt (random nonce), thinking on, 200 output tokens, temperature 0, 2 warm + 5 runs, median.
 
 | Preset | Model / KV | Layout and key flags | Decode tok/s | Prefill tok/s | Notes |
 |---|---|---|---:|---:|---|
-| Plan 1 `qwen4` (current) | Qwen4-35B-A3B UD-Q8, 1M FP16 KV | 2 cards, layer split auto [0,1]; `--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4` | **163.0** | **1528.5** | client chapter 123.8 / 1651.4; draft accept 64.1%; hard-16 quality 15/16 |
-| Plan 2 `qwen4-single` | same | 1 card `--gpu 1` (x16) | **89.1** | **1106.1** | client 74.6 / 1205.6; 64.8% |
-| Plan 3 `qwen38` | Qwen3.8-Flash-Next IQ4_XS, 256K FP16 KV | 2 cards, peer [1,0]; `--prefill 8192` | **63.5** | **1600.7** | client 61.1 / 1663.3; 68.9%; 16/16 |
-| Plan 4 `qwen38-single` | same | 1 card `--gpu 1` (x16), no peer | **46.5** | **1311.3** | client 44.9 / 1418.3; 64.4% |
-| Q4 single (earlier, 12-15/18) | Qwen4-35B-A3B AD-Q4_K_M (q4_lite), 512K int8 KV | 1 card `--gpu 1`; `--prefill 4096 --kv-resident 20480 --spec 4` | **145.9** | **2477.9** | official bench (32K ctx): chat 135.7 / agent 152.0; 4K 2435, 16K 2771; draft 57.0% |
+| Plan 1 (dual-card, layer split) | 35B-A3B MoE, Q8 weights, 1M FP16 KV | 2 cards, layer split auto [0,1]; `--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4` | **163.0** | **1528.5** | draft accept 64.1% |
+| Plan 2 (single card) | same | 1 card `--gpu 1` (x16) | **89.1** | **1106.1** | 64.8% |
+| Plan 3 (dual-card peer) | MoE, IQ4_XS weights, 256K FP16 KV | 2 cards, peer [1,0]; `--prefill 8192` | **63.5** | **1600.7** | 68.9% |
+| Plan 4 (single card) | same | 1 card `--gpu 1` (x16), no peer | **46.5** | **1311.3** | 64.4% |
+| Q4 single (earlier, 12-15/18) | 35B-A3B MoE, Q4_K_M weights, 512K int8 KV | 1 card `--gpu 1`; `--prefill 4096 --kv-resident 20480 --spec 4` | **145.9** | **2477.9** | official bench (32K ctx): chat 135.7 / agent 152.0; 4K 2435, 16K 2771; draft 57.0% |
 | Q4 dual (earlier, 12-18) | same | 2 cards, layer split; `--kv int8 --spec 4` | **155.8–164.3** | **2835–3202** | 1 warm + 3 runs; peer mode 128.2 / 2470.3 |
 
 The two Q4 rows were measured earlier with a shorter harness (1 warm + 3 runs, 7.9K prompt) and different context settings (512K / 1M), so read them as the same ballpark rather than exact peers of the four presets: Q4 matches Q8 on decode and is faster on prefill (int8 KV, smaller pack, `--prefill 4096`).

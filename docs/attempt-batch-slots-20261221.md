@@ -12,7 +12,7 @@ configuration we run.
   (`SAVE <slot> <path>`, `/slots/<n>?action=save|restore`, optional `id_slot` on chat requests).
 - Dual-card config: two V100 16GB, layer split, `"parallel": 2`, `--batch-mtp --batch-groups 1`,
   `--prompt-cache 24 --prompt-cache-spread`, one 1M-token FP16 KV per slot.
-- Single-card control: plan 2's config unchanged (`--gpu 1`, the same flags, one 1M FP16 KV)
+- Single-card control: the single-card preset's config unchanged (`--gpu 1`, the same flags, one 1M FP16 KV)
   plus `--batch 2 --batch-mtp --batch-groups 1` on the same binary — one variable changed.
 - Proxy: keeps one hot session per batch slot; same key reuses its slot, otherwise a free
   slot, otherwise LRU eviction; requests beyond N wait for a slot; idle auto-save,
@@ -46,16 +46,16 @@ So with two slots, single-request speed dropped by roughly 40 %, total throughpu
 concurrent requests was about the same as one single-slot stream, and cold prefill was
 about half.
 
-## Single-card control (same binary, plan 2 config + `--batch 2`)
+## Single-card control (same binary, single-card config + `--batch 2`)
 
 To separate "dual-card / our patch / proxy" from "the batch path itself", the same binary
-was run on one card (plan 2 config, GPU1 only, 1M FP16 KV) with only
+was run on one card (single-card preset, GPU 1 only, 1M FP16 KV) with only
 `--batch 2 --batch-mtp --batch-groups 1` added. Input: 7.2K-token prompt, thinking on,
 200 output tokens, temperature 0; single = 1 warm + 3 runs; concurrent = 3 rounds of two
 threads sending fresh 7.2K prompts at once; cold prefill = 15.8K-token prompt, 8 output
 tokens, no thinking, 2 runs.
 
-| Metric | Plan 2, single slot | Plan 2 + `--batch 2` |
+| Metric | Single-card, single slot | Single-card + `--batch 2` |
 |---|---|---|
 | Single-stream decode | 89.1 tok/s | **46.2** tok/s (46.2 / 46.2 / 45.7) |
 | Single-stream prefill (7.2K) | 1106.1 tok/s | **304.2** tok/s (300.3 / 304.2 / 305.8) |
@@ -127,7 +127,7 @@ scaling factor. The loss is in the baseline, not in the scaling.
 
 # 中文说明
 
-状态：**正确性已验证，性能不如单槽，不作为默认配置。** 补丁和代理改动保留在仓库里，方便复现和继续调优；现役仍是单槽引擎 + 三层 KV 槽。
+状态：**正确性已验证，性能不如单槽，不作为默认配置。** 补丁和代理改动保留在仓库里，方便复现和继续调优；默认仍是单槽引擎 + 三层 KV 槽。
 
 ## 试了什么
 
@@ -144,7 +144,7 @@ Strata 0.2.31 打上 `patches/0002-batch-slot-session.patch`（会话存取按�
 
 同机同提示实测（生成 200 token；15.6K 长提示 prefill）：
 
-| 指标 | 单槽（现役） | 批槽 N=2 |
+| 指标 | 单槽（默认） | 批槽 N=2 |
 |---|---|---|
 | 单发 decode | 约 127–133 token/s | 约 70–78 token/s |
 | 双发合计 | 串行 | 约 97–114 token/s |

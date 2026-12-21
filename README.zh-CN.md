@@ -157,9 +157,9 @@ stateDiagram-v2
 
 - 通过 Strata 的 HTTP 会话存取接口调用；预设 JSON 只读几个字段：`args`（并行参数、模型名）、`slot_save_path`、`api_key`、`model_name`。
 - 引擎实际使用的槽目录，从 `<配置目录>/logs/serve-8081.log` 末尾的 `slot save/restore on: <目录>` 行读取，因为它可能和配置里的 `slot_save_path` 不一致。日志文件名写死；启动脚本命名不同时，改 `_engine_logged_slot_dir()`，或保证配置里的路径就是真实路径。
-- `PRESET_CFG` 维护预设名到配置文件的映射（相对 `KV_MODELS_DIR`）；`KV_PRESET_FILE`（默认 `~/models/.model`）存当前预设名，读不到就用 `qwen4`。切换脚本不写这个文件时，设环境变量或改默认值。
+- `PRESET_CFG` 维护预设名到配置文件的映射（相对 `KV_MODELS_DIR`）；`KV_PRESET_FILE`（默认 `~/models/.model`）存当前预设名，读不到就用代码里的默认预设名。切换脚本不写这个文件时，设环境变量或改默认值。
 - 想跳过自动探测，显式设置 `UPSTREAM_KIND=strata` 和 `UPSTREAM_PORT`。
-- 以下预设会被拒绝：没配 `slot_save_path`；模型名以 `hy4-flash` 开头；没打批槽补丁却带并行/批处理参数。
+- 以下预设会被拒绝：没配 `slot_save_path`；模型属于不支持会话文件的家族（代理按模型名前缀判断）；没打批槽补丁却带并行/批处理参数。
 
 ### 3.4 GPU 布局
 
@@ -283,9 +283,9 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 | 配置 | 单流 decode token/s | 双并发合计 token/s | 冷 prefill token/s | 专家缓存 | 备注 |
 |---|---:|---:|---:|---|---|
-| 双卡单槽（现役 `qwen4`） | 127–133 | —（串行） | 1358–1587（15.6K） | 3276 / 10.20 GiB | 生产配置；7.2K 基准口径 163.0 / 1528.5 |
+| 双卡单槽（方案一） | 127–133 | —（串行） | 1358–1587（15.6K） | 3276 / 10.20 GiB | 参考配置；7.2K 基准口径 163.0 / 1528.5 |
 | 双卡批槽 N=2（`"parallel": 2`、`--batch-mtp`、`patches/0002`） | 70–78 | 97–114 | 745–796（15.6K） | 2599（CUDA0）/ 8.09 GiB | 宿主内存 +48 GB |
-| 单卡方案二 `qwen4-single`（`--gpu 1`） | 89.1 | —（串行） | 1106.1（7.2K） | 1947 / 6.06 GiB | 对照基线 |
+| 单卡方案二（`--gpu 1`） | 89.1 | —（串行） | 1106.1（7.2K） | 1947 / 6.06 GiB | 对照基线 |
 | 单卡方案二 + `--batch 2`（控制变量） | 46.2 | 58.7 | 304.2（7.2K）/ 360（15.8K 冷） | 963 / 3.00 GiB | 只加 `--batch 2 --batch-mtp --batch-groups 1`；chunk 4096 → 512，93.8% 路由落 CPU |
 
 要点：
@@ -326,30 +326,30 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## 附录 A · 参考配置（测试机与参数）
 
-### A.1 机器、引擎与现有架构
+### A.1 机器、引擎与部署形态
 
 | 项目 | 值 |
 |---|---|
 | CPU / 内存 | Intel Xeon E5-2686 v4（18 核 36 线程）；125 GB；`/dev/shm` 63 GB |
 | GPU | 2× Tesla V100-SXM2-16GB，驱动 580.196.07；NVLink 报未启用（layer split 走 PCIe） |
 | 系统 / CUDA | Ubuntu 24.04.5 LTS，内核 6.8.0-155；nvcc 12.0 |
-| 引擎 | Strata 0.2.31（engine 0.1.74），arch `qwen4exp_q4_lite` |
-| 现有架构 | 显存里一个热会话；`kvslot-proxy` 三层 KV 槽（热 显存 / 温 `/dev/shm/kvslots` / 冷 `~/models/slots-ssd`）；引擎 `--prompt-cache 24 --prompt-cache-spread` |
-| 模型（现役） | Qwen4-35B-A3B UD-Q8，model id `qwen4-35b-a3b-ud-q8`（trunk40 q8 + PLE q8 + expert-profile + MTP runtime） |
-| 引擎参数（现役） | `--max-context 1048576 --kv fp16 --kv-resident 20480 --prefill 2048 --prefill-pipe 1024 --pipeline-windows 2 --spec 4 --prompt-cache 24 --prompt-cache-spread --conversation-cache-mib 32000 --expert-cache auto --vram-reserve-mib 300 --ple-io ram --layer-split auto --vision` |
+| 引擎 | Strata 0.2.31（engine 0.1.74） |
+| 部署形态 | 显存里一个热会话；`kvslot-proxy` 三层 KV 槽（热 显存 / 温 `/dev/shm/kvslots` / 冷 `~/models/slots-ssd`）；引擎 `--prompt-cache 24 --prompt-cache-spread` |
+| 模型（测试机） | 35B-A3B MoE，Q8 权重，1M FP16 KV（含 MTP 草稿头） |
+| 引擎参数（测试机） | `--max-context 1048576 --kv fp16 --kv-resident 20480 --prefill 2048 --prefill-pipe 1024 --pipeline-windows 2 --spec 4 --prompt-cache 24 --prompt-cache-spread --conversation-cache-mib 32000 --expert-cache auto --vram-reserve-mib 300 --ple-io ram --layer-split auto --vision` |
 | 代理参数 | `UPSTREAM_PORT=8081`、`MIN_COLD_TOKENS=512`、温层预算 40 GiB（保留 8 GiB）、空闲 120 秒自动存槽 |
 
 ### A.2 方案预设与实测速度
 
-本机口径：7.2K token 提示词（带随机 nonce）、开思考、生成 200 token、temperature 0，2 暖 + 5 跑取中位。客户端口径（客户端章节）：另一台客户端发起、11000 字真实章节、5 跑取中位。
+本机口径：7.2K token 提示词（带随机 nonce）、开思考、生成 200 token、temperature 0，2 暖 + 5 跑取中位。
 
 | 预设 | 模型 / KV | 布局与关键参数 | decode token/s | prefill token/s | 备注 |
 |---|---|---|---:|---:|---|
-| 方案一 `qwen4`（现役） | Qwen4-35B-A3B UD-Q8，1M FP16 KV | 双卡 layer split auto [0,1]；`--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4` | **163.0** | **1528.5** | 客户端章节 123.8 / 1651.4；草稿接受 64.1%；hard 16 题 15/16 |
-| 方案二 `qwen4-single` | 同上 | 单卡 `--gpu 1`（x16） | **89.1** | **1106.1** | 客户端 74.6 / 1205.6；64.8% |
-| 方案三 `qwen38` | Qwen3.8-Flash-Next IQ4_XS，256K FP16 KV | 双卡 peer [1,0]；`--prefill 8192` | **63.5** | **1600.7** | 客户端 61.1 / 1663.3；68.9%；16/16 |
-| 方案四 `qwen38-single` | 同上 | 单卡 `--gpu 1`（x16），无 peer | **46.5** | **1311.3** | 客户端 44.9 / 1418.3；64.4% |
-| Q4 单卡（历史，12-15/18） | Qwen4-35B-A3B AD-Q4_K_M（q4_lite），512K int8 KV | 单卡 `--gpu 1`；`--prefill 4096 --kv-resident 20480 --spec 4` | **145.9** | **2477.9** | 官方 bench（32K ctx）：chat 135.7 / agent 152.0；4K 2435、16K 2771；草稿 57.0% |
+| 方案一（双卡 layer split） | 35B-A3B MoE，Q8 权重，1M FP16 KV | 双卡 layer split auto [0,1]；`--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4` | **163.0** | **1528.5** | 草稿接受 64.1% |
+| 方案二（单卡） | 同上 | 单卡 `--gpu 1`（x16） | **89.1** | **1106.1** | 64.8% |
+| 方案三（双卡 peer） | MoE，IQ4_XS 权重，256K FP16 KV | 双卡 peer [1,0]；`--prefill 8192` | **63.5** | **1600.7** | 68.9% |
+| 方案四（单卡） | 同上 | 单卡 `--gpu 1`（x16），无 peer | **46.5** | **1311.3** | 64.4% |
+| Q4 单卡（历史，12-15/18） | 35B-A3B MoE，Q4_K_M 权重，512K int8 KV | 单卡 `--gpu 1`；`--prefill 4096 --kv-resident 20480 --spec 4` | **145.9** | **2477.9** | 官方 bench（32K ctx）：chat 135.7 / agent 152.0；4K 2435、16K 2771；草稿 57.0% |
 | Q4 双卡（历史，12-18） | 同上 | 双卡 layer split；`--kv int8 --spec 4` | **155.8–164.3** | **2835–3202** | 1 暖 + 3 跑；peer 模式 128.2 / 2470.3 |
 
 两行 Q4 是更早用较短流程测的（1 暖 + 3 跑、7.9K 提示），上下文设置也不同（512K / 1M），只能当作同一量级参考，不是四档预设的严格对照：Q4 的 decode 与 Q8 相当，prefill 更高（int8 KV、包更小、`--prefill 4096`）。

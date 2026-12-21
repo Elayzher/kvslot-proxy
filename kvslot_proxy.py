@@ -13,7 +13,7 @@ Strata smart KV tiers (2026-12-20, batch slots 2026-12-21):
          chats stay serialized as before.
   WARM = session files in /dev/shm/kvslots (RAM backed, survives engine/proxy restarts,
          lost on reboot).  Preferred tier and where slots normally stay; hot is saved here first.
-  COLD = session files in ~/models/slots-ssd (SSD, survives reboot, LRU + TTL + disk budget).
+  COLD = session files on SSD (KV_COLD_DIR; survives reboot, LRU + TTL + disk budget).
   - SSD policy: a warm slot is NOT demoted for being idle (KV_WARM_IDLE_DEMOTE_SEC=0).  The SSD
     is written once on a service stop / host shutdown (POST /v1/slots/archive) or when the
     warm RAM budget is genuinely exceeded.
@@ -30,11 +30,11 @@ Strata smart KV tiers (2026-12-20, batch slots 2026-12-21):
     batch-slot patch the engine accepts "SAVE <slot> <path>" / "RESTORE <slot> <path>" per batch
     slot, and the proxy auto-detects it (n_slots from "parallel"/"batch"/"--batch N") and runs
     one hot record per slot; without the patch it falls back to the old refused/incapable
-    behaviour.  The hy4-flash model still has no session files.  Single-card, layer-split
-    dual-card (plan 1) and peer dual-card (plan 3, its second GPU only caches expert weights so
-    the K/V is all on the main card) all persist KV.  A session file saved on one card layout is
-    re-carved in the engine on RESTORE for the other layout (single <-> layer split), so the same
-    slot is reused across plan 1/2 and plan 3/4; batch slots follow the same rules.
+    behaviour.  Some model families still have no session files (rejected at preset load).
+    Single-card, layer-split dual-card and peer dual-card (the second GPU only caches expert
+    weights, so the K/V is all on the main card) all persist KV.  A session file saved on one
+    card layout is re-carved in the engine on RESTORE for the other layout (single <-> layer
+    split), so the same slot is reused across layouts; batch slots follow the same rules.
 
 Endpoints
   GET  /health
