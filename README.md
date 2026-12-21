@@ -160,8 +160,20 @@ folder and lose the memory headroom guard; not tested there.
 | Two-GPU modes | Both dual-card modes work and were tested: layer split (`--layer-split`) and peer (the second card caches expert weights only; the whole K/V stays on the main card). Dual-card session files are format v2 (per-stage images), an engine change of ours from 12-20; make sure your Strata build has it. |
 | Single ↔ two-GPU restores | Needs `patches/0001-cross-topology-session-reshape.patch` (made against 0.2.31 sources; newer versions may need a rebase). |
 | Cross-slot reuse | Checkpoint-based; a saved slot carries one checkpoint (see "Pitfalls"). |
-| Rejected presets | `args` containing `--batch` / `--parallel` / `--slots` (parallel/batch slots), no `slot_save_path`, or a model name starting with `hy4-flash`. |
+| Batch (parallel) slots | Supported with `patches/0002-batch-slot-session.patch`: with `"parallel": N` (or `--batch N`) the proxy keeps one hot session per batch slot, so up to N conversations run truly concurrently in VRAM and a request that finds all slots busy waits for one. Without the patch an engine refuses session files under `--batch`, and the proxy falls back to treating that preset as incapable (as before). |
+| Rejected presets | No `slot_save_path`, a model name starting with `hy4-flash`, or parallel/batch flags on an engine without the batch-slot patch. |
 | `llama-server` | Legacy path works (tested with `llama-server` + a 0.5B model): one hot slot + save/restore via `--slot-save-path` + LRU over saved slot files. No WARM tier (saved slots go straight to disk); the three tiers are not wired to it. |
+
+**True concurrency with batch slots (2026-12-21).** With `"parallel": 2` (two V100 16GB,
+`--batch-mtp --batch-groups 1`) the proxy keeps two hot sessions in VRAM at once. Measured on
+the live server: two simultaneous 300-token generations finished in 6.9 s total (≈46–49 tok/s
+each); with three requests the third waited ≈5.5 s for a slot to free; a third conversation
+arriving while both slots were busy ended with the older slot saved to the warm tier (≈0.4 s)
+and later restored with `cache_n 914`, 162 ms prefill. Single requests are unchanged (same
+session continues as a hot hit, 15 prompt tokens). Slot files use the same
+`slot_save_path` and `kvslot-<key>.bin` naming; a file written by a single-slot layout restores
+into a batch slot and vice versa. Idle auto-save applies per slot, and
+`presave`/`archive`/`evict` save every hot slot that holds at least `MIN_COLD_TOKENS` tokens.
 
 **Tested against llama.cpp (2026-12-21).** With an off-the-shelf `llama-server` (CPU, 0.5B
 model, its own ports 18000 / 18081 and a scratch directory — the live config was not touched),
@@ -284,11 +296,11 @@ quantised KV, unless noted).
 |---|---|---|
 | GET | `/health` | liveness |
 | GET | `/v1/models` | upstream model list + slot summary |
-| POST | `/v1/chat/completions` | proxy to upstream; extra fields `agent`, `thinking`, `session`; header `x-kvslot-session` |
+| POST | `/v1/chat/completions` | proxy to upstream; extra fields `agent`, `thinking`, `session`, `id_slot` (optional batch-slot preference); header `x-kvslot-session` |
 | GET | `/v1/slots` | registry: hot / warm / cold slots, sizes, hits, budgets (metadata only; does not block behind a long request) |
-| POST | `/v1/slots/presave` | save the hot slot into WARM now |
-| POST | `/v1/slots/archive` | save the hot slot, then move all WARM slots to COLD (for stop / shutdown) |
-| POST | `/v1/slots/evict` | save the hot slot, then evict COLD by LRU |
+| POST | `/v1/slots/presave` | save every hot slot (with at least `MIN_COLD_TOKENS` tokens) into WARM now |
+| POST | `/v1/slots/archive` | save every hot slot, then move all WARM slots to COLD (for stop / shutdown) |
+| POST | `/v1/slots/evict` | save every hot slot, then evict COLD by LRU |
 
 ## Environment variables
 
@@ -326,8 +338,9 @@ tiers" section; edit them to match your setup.
   the upstream is Strata.** With `llama-server` the proxy falls back to a simpler path: one hot
   slot plus manual save/restore through llama.cpp's `/slots/:id?action=save|restore|erase`, with
   a cold LRU. Bringing the tiers to llama.cpp is not done yet.
-- **One hot slot, serial requests.** Built for one person (or one agent harness) talking to one
-  model at a time.
+- **Hot slots: one, or one per batch slot.** A single-slot engine stays serial (one request at a
+  time). With batch slots (`patches/0002`) there are N hot slots and up to N requests run
+  concurrently; anything beyond that queues for a free slot.
 - **Cross-layout restore** (a session saved on one GPU layout restored on another) needs the
   engine patch in `patches/`; stock Strata does not have it. Not submitted upstream; if an issue
   or PR is opened, the link will be added here.
@@ -340,11 +353,14 @@ tiers" section; edit them to match your setup.
 
 ## Patches
 
-`patches/0001-cross-topology-session-reshape.patch` is a modification of Strata's own
-conversation-cache code (MIT, see `LICENSE-Strata` and `patches/NOTICE.md`). It lets a session
+`patches/0001-cross-topology-session-reshape.patch` and `patches/0002-batch-slot-session.patch`
+are modifications of Strata's own code (MIT, see `LICENSE-Strata` and `patches/NOTICE.md`). It lets a session
 file saved on a single GPU be restored on a two-GPU layer split and vice versa: the engine
 merges the per-stage pieces on the host and re-slices them for the layout that is actually
-running. Apply with `git apply -p1` (or `patch -p1`) inside a Strata 0.2.31 source tree.
+running. `0002` makes session SAVE/RESTORE work per batch slot (`SAVE <slot> <path>` /
+`RESTORE <slot> <path>`, `/slots/<n>?action=save|restore`, optional `id_slot` in chat
+requests), which is what lets the proxy keep one hot session per batch slot. Apply with
+`git apply -p1` (or `patch -p1`) inside a Strata 0.2.31 source tree.
 
 ## License
 

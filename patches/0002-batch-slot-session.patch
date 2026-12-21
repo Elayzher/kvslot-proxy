@@ -1,0 +1,711 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -22135,7 +22135,24 @@
+             // (A verifier commit that fails before the command still answers ERR and exits, as for a request.)
+             if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
+                 const bool save = line[0] == 'S';
+-                const std::string path = line.substr(save ? 5 : 8);
++                // --batch: the command names the batch slot: SAVE <slot> <path> / RESTORE <slot> <path> (route B: a
++                // session file is one idle batch slot's conversation, not the prefill workspace)
++                int batch_slot = -1;
++                std::string path;
++                if (o.batch > 0) {
++                    const size_t off = save ? 5 : 8;
++                    const size_t sp = line.find(' ', off);
++                    if (sp != std::string::npos && sp > off) {
++                        const std::string digits = line.substr(off, sp - off);
++                        char* num_end = nullptr;
++                        const long slot_v = std::strtol(digits.c_str(), &num_end, 10);
++                        if (num_end != nullptr && *num_end == '\0' && slot_v >= 0 && slot_v < (long) bs.size())
++                            batch_slot = (int) slot_v;
++                        path = line.substr(sp + 1);
++                    }
++                } else {
++                    path = line.substr(save ? 5 : 8);
++                }
+                 const auto t0 = Clock::now();
+                 auto ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
+                 auto refuse = [&](const std::string& why, strata::core::SessionError kind = strata::core::SessionError::invalid,
+@@ -22172,7 +22189,7 @@
+                 // --peer-device (its second GPU caches expert weights, not K/V): the whole session lives on the main
+                 // card exactly as in a single-card run (n_st == 0, multi_gpu false), so the session file format and
+                 // the save/restore path are the same -- no refusal here (2026-12-20).
+-                if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
++                if (o.batch > 0 && batch_slot < 0) { refuse("a batch session file names its slot: SAVE <slot> <path>"); continue; }
+                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
+                 // Layer split (--layer-split): format v2 carries the main image plus one image per later stage
+                 // (SavedConversation::stage_images), exactly what a park holds.  The draft layer's K/V is saved with
+@@ -22181,8 +22198,17 @@
+                 const size_t n_st = stages.size();
+                 if (n_st > 64) { refuse("session files do not support more than 64 layer-split stages"); continue; }
+                 if (multi_gpu && n_st == 0) { refuse("session files need the layer-split stages loaded"); continue; }
+-                const auto* session_draft = use_mtp && (n_st == 0 || mtp_first) ? &mtp.kv_state() : nullptr;
+-                const auto* stage_draft_last = use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr;
++                // Route B: a session of a batch slot carries that slot's own drafter K/V (slot_mtp[slot]), placed on the
++                // same image park_slot puts it on: stage 0 unless the split has it on the last card (mtp_first)
++                const strata::core::QsaState* batch_draft =
++                    batch_slot >= 0 && batch_mtp && !batch_df2 && slot_mtp.size() > (size_t) batch_slot
++                        ? &slot_mtp[(size_t) batch_slot]->kv_state() : nullptr;
++                const auto* session_draft = batch_slot >= 0
++                    ? (((n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 || batch_draft == nullptr) ? nullptr : batch_draft)
++                    : (use_mtp && (n_st == 0 || mtp_first) ? &mtp.kv_state() : nullptr);
++                const auto* stage_draft_last = batch_slot >= 0
++                    ? (batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? batch_draft : nullptr)
++                    : (use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr);
+                 auto stage_draft = [&](size_t k) -> const strata::core::QsaState* {
+                     return k + 1 == n_st ? stage_draft_last : nullptr;
+                 };
+@@ -22203,6 +22229,366 @@
+                     refuse(std::string("session identity: ") + e.what(), strata::core::SessionError::io);
+                     continue;
+                 }
++                // ---- route B: session files of the --batch slots ----------------------------------------------
++                // An idle cached batch slot is saved and restored in place (SAVE <slot> <path> / RESTORE <slot> <path>).
++                // The file format is the main session's; the running state, checkpoints, K/V and (with --batch-mtp) the
++                // slot's drafter K/V come from and go to that slot's own sessions bslot_ss[k][slot].  The main sessions
++                // and the solo path are not touched.
++                if (batch_slot >= 0) {
++                    BSlot& sl = bs[(size_t) batch_slot];
++                    const std::string slot_txt = "slot " + std::to_string(batch_slot);
++                    if (sl.active) { refuse(slot_txt + " is busy (a request is decoding in it)"); continue; }
++                    if (sl.partial) { refuse(slot_txt + " holds a part-read prompt; it cannot be saved or replaced"); continue; }
++                    if (!pmtp_settle()) return 1;   // (the slots' last windows queued: commits, chains)
++                    if (batch_mtp && !batch_df2 && slot_mtp.size() <= (size_t) batch_slot) {
++                        refuse("the batch slot drafters are not ready"); continue;
++                    }
++                    if (batch_mtp && !batch_df2) {
++                        std::string why;
++                        if (!slot_mtp[(size_t) batch_slot]->idle(why)) { refuse(slot_txt + ": " + why); continue; }
++                    }
++                    if (save) {
++                        if (!sl.cached || sl.ids.empty() || sl.img) { refuse("no complete session in " + slot_txt + " to save"); continue; }
++                        if (use_mtp && !batch_mtp) { refuse(slot_txt + " has no per-slot draft K/V without --batch-mtp"); continue; }
++                        bool sync_ok = true;
++                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
++                            const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
++                            if (cudaDeviceSynchronize() != cudaSuccess) { sync_ok = false; break; }
++                        }
++                        if (!sync_ok) { refuse("device sync failed", strata::core::SessionError::io); continue; }
++                        size_t bytes = 0, kept = 0, kept_stage = 0;
++                        double capture_ms = 0;
++                        try {
++                            strata::core::SessionSaveLive live_sl;
++                            {
++                                const strata::core::SessionState& s0 = *bslot_ss[0][(size_t) batch_slot];
++                                strata::core::ConversationStateSizes z;
++                                std::string why;
++                                uint64_t state = UINT64_MAX;
++                                if (strata::core::conversation_session_sizes(g, s0, z, why)) {
++                                    const uint64_t q = (uint64_t) std::max<int64_t>(s0.qsa_alloc, 0);
++                                    const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos;
++                                    if (q == 0 || per <= (UINT64_MAX - z.gdn - z.ple) / q) state = z.gdn + z.ple + q * per;
++                                }
++                                live_sl.state_bytes = state;
++                                live_sl.tokens = sl.ids.size();
++                                live_sl.images = 0;
++                                live_sl.kv_layers = (uint64_t) std::max<int64_t>(s0.qsa_alloc, 0) + (session_draft ? 1 : 0);
++                            }
++                            std::vector<strata::core::SessionSaveLive> live_stage(n_st);
++                            for (size_t k = 0; k < n_st; ++k) {
++                                const auto& kss = *bslot_ss[k + 1][(size_t) batch_slot];
++                                strata::core::ConversationStateSizes z;
++                                std::string why;
++                                uint64_t state = UINT64_MAX;
++                                if (strata::core::conversation_session_sizes(g, kss, z, why)) {
++                                    const uint64_t q = (uint64_t) std::max<int64_t>(kss.qsa_alloc, 0);
++                                    const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos;
++                                    if (q == 0 || per <= (UINT64_MAX - z.gdn - z.ple) / q) state = z.gdn + z.ple + q * per;
++                                }
++                                live_stage[k].state_bytes = state;
++                                live_stage[k].tokens = sl.ids.size();
++                                live_stage[k].images = 0;
++                                live_stage[k].kv_layers = (uint64_t) std::max<int64_t>(kss.qsa_alloc, 0) + (stage_draft(k) ? 1 : 0);
++                            }
++                            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
++                            pools_budget.shrink((size_t) -1);
++                            auto admit = [&](uint64_t need, std::string& why) {
++                                const auto mem = strata::core::sample_host_memory();
++                                const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
++                                if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
++                                why = "not enough RAM to save the session (" +
++                                      (need == UINT64_MAX ? std::string("unknown") : std::to_string(need >> 20)) +
++                                      " MiB plus a floor of " + std::to_string((long long) o.conversation_cache_min_free_mib) +
++                                      " MiB needed, " + ram_note(mem) + ")";
++                                return false;
++                            };
++                            strata::core::ConversationCheckpointSplit cs;
++                            if (n_st > 0) cs = strata::core::conversation_checkpoints_split(std::move(sl.checks), n_st);
++                            struct SlotMergeBack {
++                                strata::core::ConversationCheckpointSplit& cs;
++                                std::vector<ConvCheckpoint>& checks;
++                                bool on;
++                                ~SlotMergeBack() {
++                                    if (on && !strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
++                                }
++                            } merge_back{cs, sl.checks, n_st > 0};
++                            std::vector<ConvCheckpoint>& chain0 = n_st > 0 ? cs.stage0 : sl.checks;
++                            std::string why;
++                            uint64_t need = strata::core::session_save_peak_bytes(
++                                strata::core::session_deepest_checkpoint(chain0), live_sl);
++                            for (size_t k = 0; k < n_st; ++k) {
++                                const uint64_t b = strata::core::session_save_peak_bytes(
++                                    strata::core::session_deepest_checkpoint(cs.parts[k]), live_stage[k]);
++                                need = need > UINT64_MAX - b ? UINT64_MAX : need + b;
++                            }
++                            if (!admit(need, why)) { refuse(why, strata::core::SessionError::memory); continue; }
++                            auto no_preflight = [](uint64_t, std::string&) { return true; };
++                            std::vector<ConvCheckpoint> disk_checks;
++                            std::vector<std::vector<ConvCheckpoint>> disk_parts(n_st);
++                            bool ckpt_ok = strata::core::session_save_checkpoints(chain0, live_sl, no_preflight, disk_checks, why);
++                            for (size_t k = 0; k < n_st && ckpt_ok; ++k)
++                                ckpt_ok = strata::core::session_save_checkpoints(cs.parts[k], live_stage[k], no_preflight,
++                                                                                 disk_parts[k], why) &&
++                                          (kept_stage += disk_parts[k].size(), true);
++                            if (!ckpt_ok) { refuse(why, strata::core::SessionError::memory); continue; }
++                            kept = disk_checks.size();
++                            const std::vector<ImgKey> no_imgs;
++#ifdef STRATA_WITH_LOOP
++                            const strata::core::ConversationView view{sl.ids, no_imgs, disk_checks, sl.cvec, 0};
++#else
++                            const strata::core::ConversationView view{sl.ids, no_imgs, disk_checks, sl.cvec};
++#endif
++                            strata::core::SavedConversation meta;
++                            std::vector<strata::core::SessionKvSource> sources;
++                            std::vector<std::vector<strata::core::SessionKvSource>> stage_sources;
++                            stage_sources.reserve(n_st);
++                            auto pin_device = [](std::vector<strata::core::SessionKvSource>& list, int dev) {
++                                for (auto& src : list) {
++                                    auto inner = src.read;
++                                    if (!inner) continue;
++                                    src.read = [dev, inner](size_t part, size_t offset, void* dst, size_t n) {
++                                        const strata::core::OnDevice on(dev);
++                                        return inner(part, offset, dst, n);
++                                    };
++                                }
++                            };
++                            int main_dev = 0;
++                            (void) cudaGetDevice(&main_dev);
++                            blocking("capture", live_sl.state_bytes == UINT64_MAX ? 0 : live_sl.state_bytes);
++                            bool capture_ok = true;
++                            {
++                                const strata::core::OnDevice on0(main_dev);
++                                if (cudaDeviceSynchronize() != cudaSuccess) {
++                                    refuse("slot device sync failed", strata::core::SessionError::io);
++                                    capture_ok = false;
++                                } else if (!strata::core::conversation_snapshot_sources(meta, sources, view,
++                                                                                        *bslot_ss[0][(size_t) batch_slot],
++                                                                                        g, session_draft, err)) {
++                                    refuse(err, strata::core::SessionError::io);
++                                    capture_ok = false;
++                                }
++                            }
++                            if (!capture_ok) continue;
++                            pin_device(sources, main_dev);
++                            for (size_t k = 0; k < n_st && capture_ok; ++k) {
++                                const strata::core::OnDevice on(stages[k]->dev);
++                                if (cudaDeviceSynchronize() != cudaSuccess) {
++                                    refuse("layer-split stage sync failed", strata::core::SessionError::io);
++                                    capture_ok = false;
++                                    break;
++                                }
++#ifdef STRATA_WITH_LOOP
++                                const strata::core::ConversationView view_k{sl.ids, no_imgs, disk_parts[k], sl.cvec, 0};
++#else
++                                const strata::core::ConversationView view_k{sl.ids, no_imgs, disk_parts[k], sl.cvec};
++#endif
++                                strata::core::SavedConversation part;
++                                std::vector<strata::core::SessionKvSource> psrc;
++                                if (!strata::core::conversation_snapshot_sources(part, psrc, view_k,
++                                                                                 *bslot_ss[k + 1][(size_t) batch_slot], g,
++                                                                                 stage_draft(k), err)) {
++                                    refuse(err, strata::core::SessionError::io);
++                                    capture_ok = false;
++                                    break;
++                                }
++                                std::vector<ConvCheckpoint>().swap(disk_parts[k]);
++                                pin_device(psrc, stages[k]->dev);
++                                meta.stage_images.push_back(std::move(part));
++                                stage_sources.push_back(std::move(psrc));
++                            }
++                            if (!capture_ok) continue;
++                            capture_ms = ms();
++                            strata::core::SessionWriteOptions wo;
++                            wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
++                            wo.progress = moving;
++                            wo.phase = blocking;
++                            strata::core::SessionStatus st;
++                            if (!strata::core::session_file_write(path, meta, sources, stage_sources, id, bytes, err, wo,
++                                                                  &st)) {
++                                refuse(err, st.error, st.published);
++                                continue;
++                            }
++                            if (st.dir_flush_unsupported)
++                                std::fprintf(stderr, "strata serve: session saved to %s; this filesystem cannot flush a "
++                                                     "folder, so the new name is not flushed\n", path.c_str());
++                        } catch (const std::bad_alloc&) {
++                            refuse("not enough RAM to save the session", strata::core::SessionError::memory);
++                            continue;
++                        }
++                        std::fprintf(stderr, "strata serve: %s session saved %zu tokens, %zu of %zu checkpoints (%zu stage%s, "
++                                     "%zu stage checkpoints), %zu bytes to %s in %.1f ms (state %.1f ms)\n", slot_txt.c_str(),
++                                     sl.ids.size(), kept, sl.checks.size(), n_st, n_st == 1 ? "" : "s", kept_stage, bytes,
++                                     path.c_str(), ms(), capture_ms);
++                        std::printf("SAVED %zu %zu %.1f\n", sl.ids.size(), bytes, ms());
++                    } else {
++                        bool any_shared = false;
++                        for (size_t k = 0; k < bslot_ss.size(); ++k)
++                            if (bslot_ss[k][(size_t) batch_slot]->shared_kv) any_shared = true;
++                        if (any_shared) { refuse("session files into a batch slot do not support the shared K/V pool yet"); continue; }
++                        if (slot_kv_elastic) { refuse("session files into a batch slot do not support the elastic slot K/V yet"); continue; }
++                        strata::core::SavedConversation image;
++                        size_t bytes = 0;
++                        try {
++                            strata::core::SessionReadLimits limits;
++                            limits.progress = moving;
++                            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
++                            pools_budget.shrink((size_t) -1);
++                            limits.admit = [floor, &o](uint64_t need, std::string& why) {
++                                const auto mem = strata::core::sample_host_memory();
++                                const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
++                                if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
++                                why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
++                                      std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
++                                      ram_note(mem) + ")";
++                                return false;
++                            };
++                            const uint64_t max_tokens = (uint64_t) o.max_context;
++                            const uint64_t max_ckpts = (uint64_t) std::max(o.prompt_cache, 1);
++                            std::vector<const strata::core::SessionState*> stage_states;
++                            std::vector<const strata::core::QsaState*> stage_drafts;
++                            for (size_t k = 0; k < n_st; ++k) {
++                                stage_states.push_back(bslot_ss[k + 1][(size_t) batch_slot].get());
++                                stage_drafts.push_back(stage_draft(k));
++                            }
++                            if (!strata::core::conversation_session_reshape_limits(
++                                    limits, *bslot_ss[0][(size_t) batch_slot], stage_states, session_draft,
++                                    stage_drafts, g, max_tokens, max_ckpts, err)) {
++                                refuse(err, strata::core::SessionError::io);
++                                continue;
++                            }
++                            limits.reshape = true;
++                            strata::core::SessionStatus st;
++                            if (!strata::core::session_file_read(path, id, image, bytes, err, limits, &st)) {
++                                refuse(err, st.error);
++                                continue;
++                            }
++                        } catch (const std::bad_alloc&) {
++                            refuse("not enough RAM to read the session", strata::core::SessionError::memory);
++                            continue;
++                        }
++                        if (!image.live.imgs.empty()) { refuse("a batch slot cannot hold a session with pictures"); continue; }
++                        const double read_ms = ms();
++                        blocking("validate", bytes);
++                        {
++                            const strata::core::SessionState& s0 = *bslot_ss[0][(size_t) batch_slot];
++                            bool same_layout = image.stage_images.size() == n_st && image.layer_lo == s0.layer_lo &&
++                                               image.layer_hi == s0.layer_hi;
++                            for (size_t k = 0; same_layout && k < n_st; ++k) {
++                                const strata::core::SessionState& sk = *bslot_ss[k + 1][(size_t) batch_slot];
++                                same_layout = image.stage_images[k].layer_lo == sk.layer_lo &&
++                                              image.stage_images[k].layer_hi == sk.layer_hi;
++                            }
++                            if (!same_layout) {
++                                const size_t file_stages = image.stage_images.size();
++                                std::vector<const strata::core::SessionState*> sss;
++                                std::vector<const strata::core::QsaState*> sdr;
++                                for (size_t k = 0; k < n_st; ++k) {
++                                    sss.push_back(bslot_ss[k + 1][(size_t) batch_slot].get());
++                                    sdr.push_back(stage_draft(k));
++                                }
++                                std::string rerr;
++                                if (!strata::core::conversation_session_reshape(image, *bslot_ss[0][(size_t) batch_slot],
++                                                                                sss, session_draft, sdr, g, rerr)) {
++                                    refuse("the session file's card layout cannot be re-carved for this runtime: " + rerr);
++                                    continue;
++                                }
++                                const std::string from = file_stages == 0
++                                    ? std::string("single card session")
++                                    : std::to_string(file_stages + 1) + "-card layer split";
++                                const std::string to = n_st == 0
++                                    ? std::string("single card session")
++                                    : std::to_string(n_st + 1) + "-card layer split";
++                                std::fprintf(stderr, "strata serve: session file re-carved for this runtime: %s -> %s\n",
++                                             from.c_str(), to.c_str());
++                            }
++                        }
++                        bool stages_valid = true;
++                        for (size_t k = 0; k < n_st; ++k) {
++                            const strata::core::OnDevice on(stages[k]->dev);
++                            if (!strata::core::conversation_snapshot_validate(image.stage_images[k],
++                                                                              *bslot_ss[k + 1][(size_t) batch_slot], g,
++                                                                              stage_draft(k), err)) {
++                                refuse(err);
++                                stages_valid = false;
++                                break;
++                            }
++                        }
++                        if (!stages_valid) continue;
++                        if (!strata::core::conversation_snapshot_validate(image, *bslot_ss[0][(size_t) batch_slot], g,
++                                                                          session_draft, err)) {
++                            refuse(err);
++                            continue;
++                        }
++                        blocking("transfer", bytes);
++                        if (strata::core::conversation_snapshot_restore(image, *bslot_ss[0][(size_t) batch_slot], g,
++                                                                        session_draft, err) !=
++                            strata::core::ConversationRestore::restored) {
++                            std::fprintf(stderr, "strata serve: %s session restore %s: transfer failed: %s\n",
++                                         slot_txt.c_str(), path.c_str(), err.c_str());
++                            std::printf("FATAL restoring the session file failed after the device state was changed: %s\n",
++                                        err.c_str());
++                            std::fflush(stdout);
++                            return 1;
++                        }
++                        for (size_t k = 0; k < n_st; ++k) {
++                            const strata::core::OnDevice on(stages[k]->dev);
++                            if (strata::core::conversation_snapshot_restore(image.stage_images[k],
++                                                                            *bslot_ss[k + 1][(size_t) batch_slot], g,
++                                                                            stage_draft(k), err) !=
++                                strata::core::ConversationRestore::restored) {
++                                std::fprintf(stderr, "strata serve: %s session restore %s: stage CUDA%d transfer failed: %s\n",
++                                             slot_txt.c_str(), path.c_str(), stages[k]->dev, err.c_str());
++                                std::printf("FATAL restoring the session file failed after the device state was changed: "
++                                            "stage CUDA%d: %s\n", stages[k]->dev, err.c_str());
++                                std::fflush(stdout);
++                                return 1;
++                            }
++                            if (cudaDeviceSynchronize() != cudaSuccess) {
++                                std::fprintf(stderr, "strata serve: %s session restore %s: stage CUDA%d sync failed\n",
++                                             slot_txt.c_str(), path.c_str(), stages[k]->dev);
++                                std::printf("FATAL restoring the session file failed after the device state was changed: "
++                                            "stage CUDA%d sync failed\n", stages[k]->dev);
++                                std::fflush(stdout);
++                                return 1;
++                            }
++                        }
++                        // the slot is now this conversation: free its old checkpoints and publish the restored one
++                        if (ckpt_pool.on())
++                            for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
++                        const bool restored_cvec = image.cvec;
++                        sl = BSlot{};
++                        sl.ids = std::move(image.live.ids);
++                        if (stages.empty()) {
++                            sl.checks = std::move(image.checkpoints);
++                        } else {
++                            strata::core::ConversationCheckpointSplit cs;
++                            cs.stage0 = std::move(image.checkpoints);
++                            for (auto& si : image.stage_images) cs.parts.push_back(std::move(si.checkpoints));
++                            if (!strata::core::conversation_checkpoints_merge(std::move(cs), sl.checks)) sl.checks.clear();
++                        }
++                        sl.cvec = restored_cvec;
++                        sl.img = false;
++                        sl.active = false;
++                        sl.partial = false;
++                        sl.stop = false;
++                        sl.cached = o.prompt_cache > 0;
++                        if (sl.cached) sl.cached_tick = ++slot_cache_clock;
++                        sl.prompt_len = sl.ids.size();
++                        sl.p = (int64_t) sl.ids.size();
++                        sl.x = sl.ids.empty() ? 0 : sl.ids.back();
++                        if (batch_mtp && !batch_df2 && slot_mtp.size() > (size_t) batch_slot) {
++                            const strata::core::OnDevice on_mtp(slot_mtp[(size_t) batch_slot]->device());
++                            slot_mtp[(size_t) batch_slot]->set_prompt_len((int64_t) sl.ids.size());
++                        }
++                        std::fprintf(stderr, "strata serve: %s session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
++                                     "in %.1f ms (read+check %.1f ms)\n", slot_txt.c_str(), sl.ids.size(), sl.checks.size(),
++                                     bytes, path.c_str(), ms(), read_ms);
++                        std::printf("RESTORED %zu %zu %.1f\n", sl.ids.size(), bytes, ms());
++                    }
++                    std::fflush(stdout);
++                    continue;
++                }
+                 if (save) {
+                     if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
+                     size_t bytes = 0, kept = 0, kept_stage = 0;
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -2331,6 +2331,11 @@
+                 first_at = time.time()
+             pending.append(t)
+         prompt, left = list(ids), int(max_new)
++        # route B: the slot the caller prepared for this request (kvslot proxy: restored its session file there); only a
++        # hint - a busy or out-of-range one falls back to the usual pick
++        prefer_slot = getattr(cancel, "_strata_prefer_slot", None)
++        if not (isinstance(prefer_slot, int) and not isinstance(prefer_slot, bool) and 0 <= prefer_slot < self.batch):
++            prefer_slot = None
+         # Qwen4 pictures (strata-q4-lite): the engine reads them only as the single request (GEN, image= keys) while no slot runs, and refuses a
+         # BGEN with them.  Such a request waits for the running ones, and is not moved to a slot when another one arrives: that one waits.
+         pictures = bool(getattr(self, "q4s_engine", False) is True and (sampling or {}).get("strata_hy4_images"))
+@@ -2399,6 +2404,8 @@
+                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
+                 else:
+                     solo = pictures or (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)))
++                if prefer_slot is not None and not pictures:
++                    solo = False                            # route B: the caller prepared that batch slot for this request
+                 if solo:
+                     if getattr(self, "inkling_engine", False) and self.batch:
+                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
+@@ -2492,7 +2499,7 @@
+                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
+                             with self.slot_cv:
+-                                slot = self.pick_slot(prompt, patience_until=patience)
++                                slot = self.pick_slot(prompt, patience_until=patience, prefer=prefer_slot)
+                                 if slot is not None:
+                                     self.slot_busy[slot] = True
+                                     self.slot_claims.add(slot)
+@@ -2510,7 +2517,7 @@
+                                 self.ctl.release()
+                                 holding = False
+                             with self.slot_cv:
+-                                if self.pick_slot(prompt, patience_until=patience) is None:
++                                if self.pick_slot(prompt, patience_until=patience, prefer=prefer_slot) is None:
+                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
+                                         # the stall check of #1317 only watches a request on the control lines; one
+                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
+@@ -2521,7 +2528,7 @@
+                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
+                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
+                                     self._reap_orphan_slots()
+-                                if self.pick_slot(prompt, patience_until=patience) is None:
++                                if self.pick_slot(prompt, patience_until=patience, prefer=prefer_slot) is None:
+                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
+                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
+                             if cancel.is_set():
+@@ -2872,10 +2879,13 @@
+         "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
+         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
+ 
+-    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
++    def pick_slot(self, prompt: list[int], patience_until: float | None = None,
++                  prefer: int | None = None) -> int | None:
+         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
+         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
+-        conversations other slots hold stay for their next turns.  None: every slot is busy."""
++        conversations other slots hold stay for their next turns.  None: every slot is busy.
++        `prefer` (route B, optional): the slot a caller (kvslot proxy) prepared for this request: taken when it is
++        free; a busy one falls back to the usual choice (the engine still resumes from its session)."""
+         if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
+             # a second pass of a request (the thinking budget's wrap-up: the prompt plus what the first pass wrote plus the wrap-up) arrives while
+             # the first pass's slot is still being released: it waits for that slot, instead of taking the only free one (the chat's) and wiping it
+@@ -2883,6 +2893,10 @@
+                 sp = self.slot_prompt[b]
+                 if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
+                     return None
++        if prefer is not None and 0 <= prefer < self.batch:
++            # route B: a caller that restored a session into this slot needs this one, not just any free slot; a
++            # busy one is waited for (it frees itself at BDONE)
++            return None if self.slot_busy[prefer] else prefer
+         free = [b for b in self.slot_order if not self.slot_busy[b]]
+         if not free:
+             return None
+@@ -3189,11 +3203,11 @@
+         except (OSError, AttributeError, subprocess.TimeoutExpired):
+             pass
+ 
+-    def session_file(self, action: str, path: str) -> dict:
++    def session_file(self, action: str, path: str, slot: int | None = None) -> dict:
+         with self._exclusive_control():
+-            return self._session_file(action, path)
++            return self._session_file(action, path, slot)
+ 
+-    def _session_file(self, action: str, path: str) -> dict:
++    def _session_file(self, action: str, path: str, slot: int | None = None) -> dict:
+         """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO).
+         -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
+         is still in step (`SERR <kind> <0|1> <reason>`).  Any line this exchange does not allow - an unknown or
+@@ -3207,8 +3221,21 @@
+         that never ends is still ended."""
+         if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
+             raise ValueError("invalid session command")
++        if self.batch:
++            # route B: a session file of one batch slot (SAVE <slot> <path>); the engine refuses a missing or bad slot
++            if slot is None:
++                slot = 0
++            try:
++                slot = int(slot)
++            except (TypeError, ValueError):
++                raise ValueError("invalid session slot") from None
++            if not 0 <= slot < self.batch:
++                raise ValueError(f"invalid session slot: this engine has {self.batch} batch slots")
+         try:
+-            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
++            if self.batch:
++                self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {slot} {path}\n")
++            else:
++                self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
+             self.proc.stdin.flush()
+         except OSError:
+             raise self._engine_died() from None
+@@ -4939,12 +4966,22 @@
+             return error(501, "hy4-flash does not support session files")
+         if not self.slot_save_path or not hasattr(self.engine, "session_file"):
+             return error(501, "slot save/restore is disabled (start the server with --slot-save-path DIR)")
+-        if getattr(self.engine, "batch", 0):
+-            # #465 parallel requests do not hold the FIFO and share the engine's control lines: a session file
+-            # could interleave with a request being admitted, so the two are not combined (the engine refuses too)
+-            return error(501, "slot save/restore is not available with parallel requests (\"parallel\" / --batch)")
+-        if slot != "0":
+-            return error(400, "this server has one slot: 0")
++        parallel = int(getattr(self.engine, "batch", 0) or 0)
++        if parallel:
++            # route B: a batch engine saves/restores each slot's own session (the engine takes SAVE <slot> <path>);
++            # the slot is reserved below so no request is admitted into it meanwhile
++            try:
++                if isinstance(slot, bool):
++                    raise ValueError
++                slot_i = int(slot)
++            except (TypeError, ValueError):
++                return error(400, f"slot must be a number 0..{parallel - 1}")
++            if not 0 <= slot_i < parallel:
++                return error(400, f"this server has {parallel} slots: 0..{parallel - 1}")
++        else:
++            if slot != "0":
++                return error(400, "this server has one slot: 0")
++            slot_i = 0
+         if action not in ("save", "restore"):
+             return error(400, "action must be save or restore")
+         why = slot_filename_problem(filename)
+@@ -4960,43 +4997,74 @@
+         with self.status_lock:
+             self.status["queued"] += 1
+         waiting = True
++        reserved = False
+         try:
+             with self.fifo:
+                 with self.status_lock:
+                     self.status["queued"] -= 1
+                 waiting = False
+-                if not self.loaded():
+-                    return error(503, "the model is not loaded")
+-                with self.status_lock:
+-                    self.status.update(busy=True, phase="saving the session" if action == "save"
+-                                       else "restoring a session", started=time.time(), first_token=None,
+-                                       prompt_tokens=None, generated=None, max_tokens=None)
++                if parallel:
++                    # wait for that batch slot to be free on the server, then keep it ours: pick_slot only hands out
++                    # slots whose slot_busy is false, and the engine's control lines (below) keep admissions out
++                    deadline = time.monotonic() + self.engine.CONTROL_WAIT_S
++                    with self.engine.slot_cv:
++                        while self.engine.slot_busy[slot_i]:
++                            left = deadline - time.monotonic()
++                            if left <= 0:
++                                return error(409, f"slot {slot_i} is busy (a request is running in it)")
++                            self.engine.slot_cv.wait(timeout=min(1.0, left))
++                        self.engine.slot_busy[slot_i] = True
++                        self.engine.slot_claims.add(slot_i)
++                    reserved = True
+                 try:
+-                    if action == 'save' and getattr(self.engine, 'session_save_reclaim', False):
+-                        from serve.session_save_retry import session_file
+-                        r = session_file(self, action, path, SessionRefused)
+-                    else:
+-                        r = self.engine.session_file(action, path)
+-                except SessionRefused as e:
+-                    body = error(e.status, str(e))
+-                    body[1]["error"]["kind"] = e.kind
+-                    if e.published:
+-                        body[1]["error"]["published"] = True
+-                    return body
+-                except ValueError as e:                     # the request itself (an invalid command)
+-                    return error(400, str(e))
+-                finally:
++                    if not self.loaded():
++                        return error(503, "the model is not loaded")
+                     with self.status_lock:
+-                        self.status["busy"] = False
+-                    self.last_request_at = time.time()
++                        self.status.update(busy=True, phase="saving the session" if action == "save"
++                                           else "restoring a session", started=time.time(), first_token=None,
++                                           prompt_tokens=None, generated=None, max_tokens=None)
++                    try:
++                        if action == 'save' and getattr(self.engine, 'session_save_reclaim', False):
++                            from serve.session_save_retry import session_file
++                            r = session_file(self, action, path, SessionRefused,
++                                             slot=(slot_i if parallel else None))
++                        elif parallel:
++                            r = self.engine.session_file(action, path, slot_i)
++                        else:
++                            r = self.engine.session_file(action, path)
++                    except SessionRefused as e:
++                        body = error(e.status, str(e))
++                        body[1]["error"]["kind"] = e.kind
++                        if e.published:
++                            body[1]["error"]["published"] = True
++                        return body
++                    except ValueError as e:                     # the request itself (an invalid command)
++                        return error(400, str(e))
++                    finally:
++                        with self.status_lock:
++                            self.status["busy"] = False
++                        self.last_request_at = time.time()
++                    if parallel and action == "restore":
++                        # the engine holds this slot's conversation now: forget the tokens the server thought it held
++                        with self.engine.slot_cv:
++                            self.engine.slot_held[slot_i] = []
++                            if hasattr(self.engine, "slot_prompt"):
++                                self.engine.slot_prompt[slot_i] = []
++                            self.engine.slot_used[slot_i] = time.time()
++                finally:
++                    if reserved:
++                        with self.engine.slot_cv:
++                            self.engine.slot_busy[slot_i] = False
++                            self.engine.slot_claims.discard(slot_i)
++                            self.engine.slot_cv.notify_all()
+         finally:
+             if waiting:                                     # never reached the FIFO (an exception while waiting)
+                 with self.status_lock:
+                     self.status["queued"] -= 1
+         if action == "save":
+-            return 200, {"id_slot": 0, "filename": filename, "n_saved": r["tokens"], "n_written": r["bytes"],
++            return 200, {"id_slot": slot_i, "filename": filename, "n_saved": r["tokens"], "n_written": r["bytes"],
+                          "timings": {"save_ms": r["ms"]}}
+-        return 200, {"id_slot": 0, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
++        return 200, {"id_slot": slot_i, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
+                      "timings": {"restore_ms": r["ms"]}}
+ 
+     def set_aliases(self, aliases) -> None:
+@@ -8955,6 +9023,11 @@
+             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+             cancel = threading.Event()
++            # route B: an optional slot hint (kvslot proxy: the batch slot it prepared); ignored otherwise
++            _slot_hint = req.pop("id_slot", None)
++            _batch_n = int(getattr(getattr(svc, "engine", None), "batch", 0) or 0)
++            if (isinstance(_slot_hint, int) and not isinstance(_slot_hint, bool) and 0 <= _slot_hint < _batch_n):
++                cancel._strata_prefer_slot = _slot_hint
+             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+--- a/terminal/serve/session_save_retry.py
++++ b/terminal/serve/session_save_retry.py
+@@ -37,12 +37,17 @@
+             and required_mib(error) is not None)
+ 
+ 
+-def session_file(service, action, path, refused_type):
+-    """Called only when --session-save-reclaim is enabled; never changes RESTORE."""
++def _engine_session(engine, action, path, slot):
++    return engine.session_file(action, path) if slot is None else engine.session_file(action, path, slot)
++
++
++def session_file(service, action, path, refused_type, slot=None):
++    """Called only when --session-save-reclaim is enabled; never changes RESTORE.
++    `slot`: the batch slot whose session file is saved (route B; None = the single session)."""
+     engine = service.engine
+     process = getattr(engine, 'proc', None)
+     try:
+-        return engine.session_file(action, path)
++        return _engine_session(engine, action, path, slot)
+     except refused_type as error:
+         if not retryable(action, error) or process is None:
+             raise
+@@ -73,7 +78,7 @@
+             if not same_process():
+                 raise last_error
+             try:
+-                return engine.session_file(action, path)
++                return _engine_session(engine, action, path, slot)
+             except refused_type as failure:
+                 if not retryable(action, failure):
+                     raise

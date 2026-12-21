@@ -1,35 +1,46 @@
 #!/usr/bin/env python3
 """kvslot proxy — OpenAI-compatible front for llama-server / strata with named agent KV slots.
 
-Core idea: one hot slot in VRAM, warm/cold tiers on disk, slot key = model fingerprint x stable
-prefix, restore skips prefill, single hot slot shared by sequential agents.
+Design: hot slot in VRAM, warm/cold degradations, slot key = modelKey x stable prefix,
+restore skips prefill, single hot slot for sequential agents.
 
-Strata smart KV tiers (2026-12-20):
-  HOT  = the engine's live session in VRAM (one slot, serial).
+Strata smart KV tiers (2026-12-20, batch slots 2026-12-21):
+  HOT  = the engine's live sessions in VRAM.  A single-slot engine has one; a batch engine
+         ("parallel": N with the batch-slot session patch) exposes N slots, each its own hot
+         session, so up to N different conversations run truly concurrently in VRAM.  A request
+         that finds every slot busy waits for one (same key first, then a free slot, then LRU);
+         it is pinned to the slot the proxy prepared with "id_slot".  On a single-slot engine
+         chats stay serialized as before.
   WARM = session files in /dev/shm/kvslots (RAM backed, survives engine/proxy restarts,
          lost on reboot).  Preferred tier and where slots normally stay; hot is saved here first.
   COLD = session files in ~/models/slots-ssd (SSD, survives reboot, LRU + TTL + disk budget).
   - SSD policy: a warm slot is NOT demoted for being idle (KV_WARM_IDLE_DEMOTE_SEC=0).  The SSD
-    is written once on a service stop / host shutdown (POST /v1/slots/archive, called by
-    the stop hook) or when the warm RAM budget is genuinely exceeded.
-  - idle auto-save: a hot session idle for KV_IDLE_SAVE_SEC is saved on its own (into warm).
-  - preset switch: the service wrapper archives (save hot + move warm to cold) before stopping the engine.
+    is written once on a service stop / host shutdown (POST /v1/slots/archive) or when the
+    warm RAM budget is genuinely exceeded.
+  - idle auto-save: a hot session idle for KV_IDLE_SAVE_SEC is saved on its own (into warm);
+    with batch slots every idle hot slot is checked, reserved (in-flight) slots are skipped.
+  - preset switch: archive (save hot + move warm to cold) before stopping the engine.
   - model/preset identity: slots are kept per model fingerprint; switching model keeps them
     (warm stays in RAM until the stop-time archive) until they are reused or cleaned up.
   - matching: exact key first, then longest-common-prefix similarity (>= KV_MATCH_RATIO) over
     warm+cold snapshots of the same model; only the divergent tail is prefilled by the engine.
   - replacement: when a newly saved slot shares >= KV_MATCH_RATIO of an older, no-longer slot
     and is at least as long, the old slot is dropped (superseded).
-  - engine limit: Strata refuses session SAVE/RESTORE under --batch (and the hy4-flash model).
-    Single-card, layer-split dual-card (plan 1) and peer dual-card (plan 3, its second GPU only
-    caches expert weights so the K/V is all on the main card) all persist KV.  A session file
-    saved on one card layout is re-carved in the engine on RESTORE for the other layout
-    (single <-> layer split), so the same slot is reused across plan 1/2 and plan 3/4.
+  - engine limit: an unpatched Strata refuses session SAVE/RESTORE under --batch.  With our
+    batch-slot patch the engine accepts "SAVE <slot> <path>" / "RESTORE <slot> <path>" per batch
+    slot, and the proxy auto-detects it (n_slots from "parallel"/"batch"/"--batch N") and runs
+    one hot record per slot; without the patch it falls back to the old refused/incapable
+    behaviour.  The hy4-flash model still has no session files.  Single-card, layer-split
+    dual-card (plan 1) and peer dual-card (plan 3, its second GPU only caches expert weights so
+    the K/V is all on the main card) all persist KV.  A session file saved on one card layout is
+    re-carved in the engine on RESTORE for the other layout (single <-> layer split), so the same
+    slot is reused across plan 1/2 and plan 3/4; batch slots follow the same rules.
 
 Endpoints
   GET  /health
   GET  /v1/models                    upstream list + slot summary
-  POST /v1/chat/completions          accepts extra fields: "agent", "thinking"
+  POST /v1/chat/completions          accepts extra fields: "agent", "thinking", "id_slot" (optional
+                                     batch-slot preference; the proxy pins the slot it prepared)
   GET  /v1/slots                     slot registry (hot/warm/cold, sizes, hits, limits)
   POST /v1/slots/presave             save the hot slot now (into warm)
   POST /v1/slots/archive             save the hot slot, then move all warm slots to cold (on stop)
@@ -64,7 +75,7 @@ MAX_COLD_SLOTS = int(os.environ.get("MAX_COLD_SLOTS", "16"))
 THINKING_MAP = {"off": "off", "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}
 LOG = os.path.expanduser(os.environ.get("PROXY_LOG", "~/models/kvslot/proxy.log"))
 
-_lock = threading.Lock()       # serializes engine slot ops + chat requests (heavy engine IO)
+_lock = threading.Lock()       # serializes engine slot ops (and whole chats on a single-slot engine)
 _mlock = threading.RLock()     # protects metadata for fast reads (/v1/slots never blocks on IO)
 
 _state = {
@@ -165,12 +176,28 @@ def slots_list(auth=None):
         return []
 
 
-def hot_tokens(auth=None):
+def hot_tokens(auth=None, slot=0):
     for s in slots_list(auth):
-        if s.get("id", -1) != 0:
+        try:
+            sid = int(s.get("id", s.get("slot", -1)))
+        except (TypeError, ValueError):
             continue
-        return int(s.get("n_prompt_tokens") or s.get("n_past") or 0)
+        if sid != int(slot):
+            continue
+        return int(s.get("n_prompt_tokens") or s.get("n_past") or s.get("held_tokens") or 0)
     return 0
+
+
+def strata_slot_is_idle(slot, auth=None):
+    """True when engine batch slot `slot` is not processing a request."""
+    for s in slots_list(auth):
+        try:
+            sid = int(s.get("id", s.get("slot", -1)))
+        except (TypeError, ValueError):
+            continue
+        if sid == int(slot):
+            return not bool(s.get("is_processing"))
+    return False
 
 
 def evict_cold_locked():
@@ -333,13 +360,95 @@ def _empty_hot():
 STRATA = {
     "fp": None,
     "preset": None,
+    "batch": False,      # route B: engine runs --batch N slots, each saved/restored by slot number
+    "n_slots": 0,
     "capable": False,
     "why": "",
     "engine_slot_dir": None,
-    "hot": _empty_hot(),
+    "hot": _empty_hot(),   # single-slot engines: the one hot session
+    "hots": [],            # batch engines: one hot session record per engine slot
     "warm": {},
     "cold": {},
 }
+# Route B slot pool (batch engines): which engine slot a proxied request owns. Non-blocking pool; requests beyond
+# the slot count wait here until a slot frees (the "queue" the concurrent front promises).
+_slot_lock = threading.Lock()
+_slot_cond = threading.Condition(_slot_lock)
+_slot_rsv = {"busy": [], "owner": []}
+
+
+def _strata_batch():
+    return bool(STRATA.get("batch"))
+
+
+def _hot(slot=None):
+    """The live-session record of engine slot `slot` (batch engine) or the single hot session."""
+    if _strata_batch():
+        hots = STRATA.get("hots") or []
+        i = 0 if slot is None else int(slot)
+        if hots and 0 <= i < len(hots):
+            return hots[i]
+    return STRATA["hot"]
+
+
+def _set_hot(slot, rec):
+    """Replace the live-session record (caller holds _mlock)."""
+    if _strata_batch():
+        hots = STRATA.get("hots") or []
+        i = 0 if slot is None else int(slot)
+        if hots and 0 <= i < len(hots):
+            hots[i] = rec
+            if i == 0:
+                STRATA["hot"] = rec
+            return
+    STRATA["hot"] = rec
+
+
+def strata_acquire_slot(key):
+    """Batch engine: reserve a free engine slot for one request (blocks while all are busy = the queue).
+    Prefers a slot whose live session already holds `key`, then an empty one, then any free one."""
+    if not _strata_batch():
+        return 0
+    waited_from = None
+    with _slot_cond:
+        n = len(_slot_rsv["busy"])
+        if n <= 0:
+            return 0
+        while True:
+            free = [i for i in range(n) if not _slot_rsv["busy"][i]]
+            if free:
+                with _mlock:
+                    hots = STRATA.get("hots") or []
+                    same = [i for i in free if i < len(hots) and hots[i].get("key") == key]
+                    empty = [i for i in free if i < len(hots) and not hots[i].get("key")]
+                if same:
+                    pick = same[0]
+                elif empty:
+                    pick = empty[0]
+                else:
+                    with _mlock:
+                        hots = STRATA.get("hots") or []
+                        pick = min(free, key=lambda i: (float(hots[i].get("last_used") or 0)
+                                                        if i < len(hots) else 0.0, i))
+                _slot_rsv["busy"][pick] = True
+                _slot_rsv["owner"][pick] = key
+                if waited_from is not None:
+                    log("strata_slot_queued", key=key, slot=pick,
+                        wait_s=round(time.time() - waited_from, 2))
+                return pick
+            if waited_from is None:
+                waited_from = time.time()
+            _slot_cond.wait(1.0)
+
+
+def strata_release_slot(slot):
+    if not _strata_batch() or slot is None:
+        return
+    with _slot_cond:
+        if 0 <= slot < len(_slot_rsv["busy"]):
+            _slot_rsv["busy"][slot] = False
+            _slot_rsv["owner"][slot] = None
+            _slot_cond.notify_all()
 _SNAP_CACHE = OrderedDict()
 _SNAP_CACHE_MAX = 6
 _eng_cache = {"at": 0.0, "sig": None, "state": None}
@@ -379,26 +488,65 @@ def _read_preset_name():
 _SLOT_LOG_RE = re.compile(r"slot save/restore on:\s*(\S+)")
 
 
-def _engine_logged_slot_dir(cfg_path):
-    """The running engine prints its real slot_save_path at startup into <cfg dir>/logs/serve-8081.log.
+def _engine_logged_slot_dir(cfg_path, extra_logs=None):
+    """The running engine prints its real slot_save_path at startup into <cfg dir>/logs/serve-8081.log
+    (or the config's own "log" file, which batch presets keep in the config directory).
     That path can differ from the preset file while the file was edited without restarting."""
     if not cfg_path:
         return None
-    log_path = os.path.join(os.path.dirname(cfg_path), "logs", "serve-8081.log")
-    try:
-        with open(log_path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - 512 * 1024))
-            tail = f.read().decode("utf-8", "replace")
-    except OSError:
-        return None
+    cands = [os.path.join(os.path.dirname(cfg_path), "logs", "serve-8081.log")]
+    for p in (extra_logs or []):
+        if p and p not in cands:
+            cands.append(p)
     last = None
-    for m in _SLOT_LOG_RE.finditer(tail):
-        last = m.group(1)
+    for log_path in cands:
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 512 * 1024))
+                tail = f.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        for m in _SLOT_LOG_RE.finditer(tail):
+            last = m.group(1)
+        if last:
+            break
     if last and os.path.isdir(last):
         return os.path.normpath(last)
     return None
+
+
+def _batch_slot_count(cfg, args):
+    """The engine's --batch slot count: cfg "parallel"/"batch"/"slots", or --batch N / --parallel N / --slots N."""
+    n = 0
+    for k in ("parallel", "batch", "slots"):
+        v = cfg.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            n = max(n, v)
+    for i, a in enumerate(args):
+        if a in ("--batch", "--parallel", "--slots") and i + 1 < len(args):
+            try:
+                v = int(args[i + 1])
+                if v > 0:
+                    n = max(n, v)
+            except ValueError:
+                pass
+        elif a.startswith(("--batch=", "--parallel=", "--slots=")):
+            try:
+                v = int(a.split("=", 1)[1])
+                if v > 0:
+                    n = max(n, v)
+            except ValueError:
+                pass
+    return n
+
+
+def _has_batch_flag(cfg, args):
+    if any(k in cfg for k in ("parallel", "batch", "slots")):
+        return True
+    return any(a in ("--batch", "--parallel", "--slots") or a.startswith(("--batch=", "--parallel=", "--slots="))
+               for a in args)
 
 
 def engine_state():
@@ -426,20 +574,28 @@ def engine_state():
         reasons = []
         # layer-split dual-card presets (gpu: [0,1] + layer_split auto) are supported by session files since the
         # 2026-12-20 engine patch (format v2 stage images); --peer-device (its GPU only caches expert weights,
-        # the whole KV stays on the main card) is supported since the 12-20 peer rebuild.  parallel/batch still not.
-        if any(a in ("--batch", "--parallel", "--slots") for a in args):
-            reasons.append("parallel/batch")
+        # the whole KV stays on the main card) is supported since the 12-20 peer rebuild.  route B (2026-12-21):
+        # a batch engine (--batch N / "parallel": N) saves and restores each slot's own session by slot number.
+        n_slots = _batch_slot_count(cfg, args)
+        has_batch = _has_batch_flag(cfg, args)
+        if has_batch and n_slots <= 0:
+            reasons.append("parallel/batch without a slot count")
         if not slot:
             reasons.append("no slot_save_path")
         if str(cfg.get("model_name") or "").startswith("hy4-flash"):
             reasons.append("hy4-flash")
         cfg_slot = os.path.expanduser(slot) if slot else None
-        actual = _engine_logged_slot_dir(cfg_path)
+        log_name = cfg.get("log")
+        extra_logs = [os.path.join(os.path.dirname(cfg_path), str(log_name))] if log_name else []
+        actual = _engine_logged_slot_dir(cfg_path, extra_logs)
         st = {"preset": name, "cfg": cfg_path,
               "slot_dir": actual or cfg_slot,
               "slot_dir_cfg": cfg_slot,
+              "batch": bool(has_batch and n_slots >= 1),
+              "n_slots": (n_slots if n_slots > 0 else 1),
               "capable": not reasons,
-              "why": ("; ".join(reasons) if reasons else "session files ok"),
+              "why": ("; ".join(reasons) if reasons else
+                      ("session files ok (%d batch slots)" % n_slots if has_batch else "session files ok")),
               "api_key": cfg.get("api_key"), "model_name": cfg.get("model_name")}
     except Exception as e:
         st["why"] = "cfg error: %r" % (e,)
@@ -849,8 +1005,9 @@ def warm_rebalance_locked():
         if not over and not idle:
             break
         if over:
-            hot_key = STRATA["hot"].get("key")
-            pool = [k for k in warm if k != hot_key] or list(warm)
+            with _mlock:
+                hot_keys = {STRATA["hot"].get("key")} | {h.get("key") for h in (STRATA.get("hots") or []) if h.get("key")}
+            pool = [k for k in warm if k not in hot_keys] or list(warm)
             victim = min(pool, key=lambda k: float(warm[k].get("last_used") or 0))
             why = "over_budget(total=%d,budget=%d)" % (total, budget)
         else:
@@ -935,13 +1092,14 @@ def _supersede_locked(key, fp, snap, tokens):
                 _state["stats"]["superseded"] += 1
 
 
-def strata_save_hot_locked(reason="switch", auth=None):
-    """Save the engine's live session into the warm tier (or cold when warm is full).
-    Caller holds _lock. Returns (ok, detail)."""
+def strata_save_hot_locked(reason="switch", auth=None, slot=None):
+    """Save the engine's live session of `slot` (batch engine) / the single hot session into the warm tier
+    (or cold when warm is full). Caller holds _lock. Returns (ok, detail)."""
     auth = engine_auth(auth)
     st = engine_state()
+    engine_slot = 0 if (slot is None or not _strata_batch()) else int(slot)
     with _mlock:
-        h = dict(STRATA["hot"])
+        h = dict(_hot(slot))
     key = h.get("key")
     if not key:
         return False, "no hot"
@@ -960,13 +1118,14 @@ def strata_save_hot_locked(reason="switch", auth=None):
     covered = _find_superset_locked(key, fp, snap, tokens)
     if covered:
         with _mlock:
-            if STRATA["hot"].get("key") == key:
-                STRATA["hot"]["saved_tokens"] = tokens
+            cur = _hot(slot)
+            if cur.get("key") == key:
+                cur["saved_tokens"] = tokens
         _state["stats"]["skipped_superset"] = _state["stats"].get("skipped_superset", 0) + 1
         log("strata_skip_superset", key=key, covered_by=covered, tokens=tokens)
         return True, "covered by %s" % covered
     fname = "kvslot-%s.bin" % key
-    res = slot_action(0, "save", fname, auth=auth)
+    res = slot_action(engine_slot, "save", fname, auth=auth)
     if not res["ok"]:
         log("strata_save_fail", key=key, reason=reason, res=str(res)[:300])
         return False, "save failed"
@@ -1013,9 +1172,10 @@ def strata_save_hot_locked(reason="switch", auth=None):
         if old:
             meta["hits"] = int(old.get("hits") or 0)
         STRATA[tier][key] = meta
-        if STRATA["hot"].get("key") == key:
-            STRATA["hot"]["saved_tokens"] = n
-            STRATA["hot"]["tier"] = tier
+        cur = _hot(slot)
+        if cur.get("key") == key:
+            cur["saved_tokens"] = n
+            cur["tier"] = tier
     if snap:
         _write_snap(key, snap)
     _state["stats"]["saves"] += 1
@@ -1023,7 +1183,7 @@ def strata_save_hot_locked(reason="switch", auth=None):
     if reason == "idle":
         _state["stats"]["idle_saves"] += 1
     log("strata_save_ok", key=key, reason=reason, tier=tier, tokens=n, bytes=nbytes,
-        timings=body.get("timings"))
+        slot=(engine_slot if _strata_batch() else None), timings=body.get("timings"))
     _supersede_locked(key, fp, snap, n)
     warm_rebalance_locked()
     cold_cleanup_locked()
@@ -1059,11 +1219,12 @@ def _ensure_engine_copy(key, meta):
     return True, dst, dst
 
 
-def strata_restore_locked(key, meta, ratio, auth=None):
-    """Restore a stored slot into the engine. Returns (ok, tokens_or_detail)."""
+def strata_restore_locked(key, meta, ratio, auth=None, slot=None):
+    """Restore a stored slot into engine slot `slot` (batch) / the single session. Returns (ok, tokens_or_detail)."""
     auth = engine_auth(auth)
     st = engine_state()
     ed = st.get("slot_dir")
+    engine_slot = 0 if (slot is None or not _strata_batch()) else int(slot)
     if meta.get("tier") == "cold" and ed and os.path.abspath(ed) == os.path.abspath(SHM_DIR):
         try:
             _promote_to_warm_locked(key, meta)
@@ -1074,7 +1235,7 @@ def strata_restore_locked(key, meta, ratio, auth=None):
     if not ok:
         return False, "file missing"
     fname = meta.get("file") or ("kvslot-%s.bin" % key)
-    res = slot_action(0, "restore", fname, auth=auth)
+    res = slot_action(engine_slot, "restore", fname, auth=auth)
     if cleanup:
         try:
             if os.path.exists(cleanup):
@@ -1102,8 +1263,32 @@ def strata_restore_locked(key, meta, ratio, auth=None):
             meta["tokens"] = tgt.get("tokens") or 0
     _state["stats"]["restores"] += 1
     log("strata_restore_ok", key=key, tier=meta.get("tier"), tokens=n,
+        slot=(engine_slot if _strata_batch() else None),
         bytes=body.get("n_read"), timings=body.get("timings"), ratio=round(ratio, 3))
     return True, n
+
+
+def _strata_ensure_slots_locked(st):
+    """Size STRATA["hots"] and the slot reservation pool to the engine's batch slot count. Caller holds _lock."""
+    n = max(1, int(st.get("n_slots") or 1))
+    batch = bool(st.get("batch"))
+    STRATA["batch"] = batch
+    STRATA["n_slots"] = n if batch else 0
+    with _mlock:
+        hots = STRATA.get("hots") or []
+        if len(hots) != n:
+            hots = [dict(hots[i]) if i < len(hots) else _empty_hot() for i in range(n)]
+            STRATA["hots"] = hots
+        if batch and hots:
+            STRATA["hot"] = hots[0]
+        elif not batch:
+            STRATA["hots"] = []
+    with _slot_lock:
+        busy = list(_slot_rsv["busy"])
+        owner = list(_slot_rsv["owner"])
+        if len(busy) != n or len(owner) != n:
+            _slot_rsv["busy"] = busy[:n] + [False] * max(0, n - len(busy))
+            _slot_rsv["owner"] = owner[:n] + [None] * max(0, n - len(owner))
 
 
 def _strata_sync_locked():
@@ -1123,8 +1308,10 @@ def _strata_sync_locked():
             log("strata_engine_change", old_fp=STRATA["fp"], new_fp=fp,
                 old_preset=STRATA["preset"], preset=st.get("preset"),
                 old_capable=STRATA["capable"], capable=st.get("capable"), why=st.get("why"))
-            had_hot = STRATA["hot"].get("key")
+            had = [h.get("key") for h in (STRATA.get("hots") or []) if h.get("key")]
+            had_hot = STRATA["hot"].get("key") or (had[0] if had else None)
             STRATA["hot"] = _empty_hot()
+            STRATA["hots"] = []
             STRATA["fp"] = fp
             STRATA["preset"] = st.get("preset")
             STRATA["capable"] = bool(st.get("capable"))
@@ -1132,11 +1319,12 @@ def _strata_sync_locked():
             STRATA["engine_slot_dir"] = st.get("slot_dir")
             changed = True
             if had_hot:
-                log("strata_hot_dropped", key=had_hot, because="engine/preset changed")
+                log("strata_hot_dropped", key=had_hot, keys=had, because="engine/preset changed")
         else:
             STRATA["capable"] = bool(st.get("capable"))
             STRATA["why"] = st.get("why")
             STRATA["engine_slot_dir"] = st.get("slot_dir")
+    _strata_ensure_slots_locked(st)
     if changed:
         _adopt_orphans()
         _persist_registry()
@@ -1178,18 +1366,18 @@ def _match_candidate_locked(key, fp, snap):
     return None, None, 0.0
 
 
-def strata_prepare_locked(key, agent, snap, auth=None):
-    """Caller holds _lock; make the engine's live session serve this request.
+def strata_prepare_locked(key, agent, snap, auth=None, slot=None):
+    """Caller holds _lock; make engine slot `slot`'s live session (batch) / the single session serve this request.
     Returns (ok, note, ratio)."""
     _strata_sync_locked()
     auth = engine_auth(auth)
     fp = STRATA.get("fp") or model_fp() or "unknown"
     now = time.time()
     with _mlock:
-        hot = dict(STRATA["hot"])
+        hot = dict(_hot(slot))
     if hot.get("key") == key:
         with _mlock:
-            h = STRATA["hot"]
+            h = _hot(slot)
             h["last_used"] = now
             h["snap"] = snap
             h["agent"] = agent
@@ -1198,13 +1386,13 @@ def strata_prepare_locked(key, agent, snap, auth=None):
         if STRATA.get("capable"):
             if int(hot.get("tokens") or 0) >= MIN_COLD_TOKENS and \
                     int(hot.get("saved_tokens") or 0) < int(hot.get("tokens") or 0):
-                strata_save_hot_locked("switch", auth)
+                strata_save_hot_locked("switch", auth, slot=slot)
         else:
             log("strata_hot_unsaved", key=hot.get("key"), preset=STRATA.get("preset"),
                 why=STRATA.get("why"), tokens=hot.get("tokens"))
             _state["stats"]["unsupported"] = _state["stats"].get("unsupported", 0) + 1
         with _mlock:
-            STRATA["hot"] = _empty_hot()
+            _set_hot(slot, _empty_hot())
     matched_key, meta, ratio = None, None, 0.0
     if STRATA.get("capable"):
         matched_key, meta, ratio = _match_candidate_locked(key, fp, snap)
@@ -1213,62 +1401,62 @@ def strata_prepare_locked(key, agent, snap, auth=None):
             why=STRATA.get("why"), warm=len(STRATA.get("warm") or {}),
             cold=len(STRATA.get("cold") or {}))
     if matched_key and meta:
-        ok, detail = strata_restore_locked(matched_key, meta, ratio, auth)
+        ok, detail = strata_restore_locked(matched_key, meta, ratio, auth, slot=slot)
         if ok:
             n = detail if isinstance(detail, int) else int(meta.get("tokens") or 0)
             with _mlock:
-                STRATA["hot"] = {"key": key, "agent": agent, "tokens": n,
-                                 "saved_tokens": (n if matched_key == key else 0),
-                                 "last_used": now, "snap": snap, "prompt_tokens": 0,
-                                 "matched": matched_key, "ratio": ratio, "tier": meta.get("tier")}
+                _set_hot(slot, {"key": key, "agent": agent, "tokens": n,
+                                "saved_tokens": (n if matched_key == key else 0),
+                                "last_used": now, "snap": snap, "prompt_tokens": 0,
+                                "matched": matched_key, "ratio": ratio, "tier": meta.get("tier")})
             if ratio < 0.999:
                 _state["stats"]["match_hits"] = _state["stats"].get("match_hits", 0) + 1
                 note = "%s match %.0f%%" % (meta.get("tier"), ratio * 100.0)
             else:
                 note = "%s restore" % meta.get("tier")
             log("strata_prepare", key=key, agent=agent, note=note, matched=matched_key,
-                ratio=round(ratio, 3), tokens=n)
+                ratio=round(ratio, 3), tokens=n, slot=slot)
             _persist_registry()
             return True, note, ratio
         log("strata_restore_fallback", key=key, matched=matched_key, detail=detail)
         low = str(detail).lower()
-        # soft = the engine refused the file for a capability/topology reason (peer/parallel, or a single-vs-dual
+        # soft = the engine refused the file for a capability/topology reason (parallel, or a single-vs-dual
         # session layout mismatch), not because the file is damaged: keep the slot for the runtime that can read it.
         soft = any(t in low for t in ("do not support", "unsupported", "single session", "later stage", "layer split"))
         if (matched_key == key or ratio >= 0.95) and not soft:
             _drop_entry_locked(matched_key, "restore_failed")
             _persist_registry()
     with _mlock:
-        STRATA["hot"] = {"key": key, "agent": agent, "tokens": 0, "saved_tokens": 0,
-                         "last_used": now, "snap": snap, "prompt_tokens": 0,
-                         "matched": None, "ratio": 0.0, "tier": None}
+        _set_hot(slot, {"key": key, "agent": agent, "tokens": 0, "saved_tokens": 0,
+                        "last_used": now, "snap": snap, "prompt_tokens": 0,
+                        "matched": None, "ratio": 0.0, "tier": None})
     _state["stats"]["cold_starts"] += 1
     log("strata_cold_start", key=key, agent=agent, preset=STRATA.get("preset"),
-        capable=STRATA.get("capable"))
+        capable=STRATA.get("capable"), slot=slot)
     return True, "cold start", 0.0
 
 
-def strata_after_request_locked(key, note, timings=None, status=200, auth=None):
+def strata_after_request_locked(key, note, timings=None, status=200, auth=None, slot=None):
     """Record the session size after a finished request and verify a restore really took."""
     now = time.time()
     with _mlock:
-        h = STRATA["hot"]
+        h = _hot(slot)
         if h.get("key") != key:
             return
         matched = h.get("matched")
         ratio = float(h.get("ratio") or 1.0)
     if status != 200:
         with _mlock:
-            if STRATA["hot"].get("key") == key:
-                STRATA["hot"]["last_used"] = now
+            if _hot(slot).get("key") == key:
+                _hot(slot)["last_used"] = now
         return
     total = 0
     if timings:
         total = int(timings.get("cache_n") or 0) + int(timings.get("prompt_n") or 0)
     if not total:
-        total = hot_tokens(engine_auth(auth))
+        total = hot_tokens(engine_auth(auth), 0 if slot is None else slot)
     with _mlock:
-        h = STRATA["hot"]
+        h = _hot(slot)
         if h.get("key") != key:
             return
         if total:
@@ -1284,8 +1472,8 @@ def strata_after_request_locked(key, note, timings=None, status=200, auth=None):
             if want >= 256 and cache_n < want * 0.5:
                 _drop_entry_locked(matched, "restore_poor")
                 with _mlock:
-                    if STRATA["hot"].get("key") == key:
-                        STRATA["hot"]["saved_tokens"] = 0
+                    if _hot(slot).get("key") == key:
+                        _hot(slot)["saved_tokens"] = 0
                 _state["stats"]["restore_poor"] += 1
                 log("strata_restore_poor", key=key, want=want, cache_n=cache_n,
                     prompt_n=timings.get("prompt_n"))
@@ -1320,6 +1508,47 @@ def engine_is_idle(auth):
         return False
 
 
+def strata_save_all_hots_locked(reason, auth=None):
+    """Save every hot slot that holds a conversation (batch: one per engine slot). Caller holds _lock.
+    Returns (ok, why, saved_count)."""
+    if _strata_batch():
+        with _mlock:
+            idxs = [i for i, h in enumerate(STRATA.get("hots") or []) if h.get("key")]
+    else:
+        idxs = [None] if _hot(None).get("key") else []
+    if not idxs:
+        return False, "no hot", 0
+    ok_all, why, n = True, "", 0
+    for s in idxs:
+        with _mlock:
+            h = dict(_hot(s))
+        if int(h.get("tokens") or 0) < MIN_COLD_TOKENS:
+            continue                             # nothing worth saving in this slot
+        ok_s, why_s = strata_save_hot_locked(reason, auth, slot=s)
+        if ok_s:
+            n += 1
+        else:
+            ok_all, why = False, why_s
+    if n == 0 and ok_all:
+        why = "below min tokens"
+    return ok_all, why, n
+
+
+def strata_live_slot_ids():
+    """Slots whose engine session holds a conversation (batch: every hot record with a key / single: slot 0)."""
+    if _strata_batch():
+        with _mlock:
+            return [i for i, h in enumerate(STRATA.get("hots") or []) if h.get("key")]
+    return [None] if _hot(None).get("key") else []
+
+
+def strata_slot_reserved(slot):
+    if not _strata_batch() or slot is None:
+        return False
+    with _slot_lock:
+        return slot < len(_slot_rsv["busy"]) and bool(_slot_rsv["busy"][slot])
+
+
 def strata_maintenance_once():
     """Idle auto-save + warm/cold tier maintenance. Non-blocking when a request is running."""
     if not _lock.acquire(blocking=False):
@@ -1329,18 +1558,25 @@ def strata_maintenance_once():
             return
         _strata_sync_locked()
         now = time.time()
+        batch = _strata_batch()
         with _mlock:
-            h = dict(STRATA["hot"])
-        if STRATA.get("capable") and h.get("key"):
+            recs = ([(i, dict(h)) for i, h in enumerate(STRATA.get("hots") or [])] if batch
+                    else [(None, dict(STRATA["hot"]))])
+        for slot, h in recs:
+            if not (STRATA.get("capable") and h.get("key")):
+                continue
+            if slot is not None and strata_slot_reserved(slot):
+                continue                       # proxy request owns this slot; its after_request updates it
             tokens = int(h.get("tokens") or 0)
             saved = int(h.get("saved_tokens") or 0)
             idle = now - float(h.get("last_used") or 0)
             if tokens >= MIN_COLD_TOKENS and saved < tokens and idle >= IDLE_SAVE_SEC:
                 auth = engine_auth()
-                if engine_is_idle(auth):
+                idle_ok = strata_slot_is_idle(slot, auth) if slot is not None else engine_is_idle(auth)
+                if idle_ok:
                     log("strata_idle_save", key=h.get("key"), idle_s=round(idle, 1),
-                        tokens=tokens)
-                    strata_save_hot_locked("idle", auth)
+                        tokens=tokens, slot=slot)
+                    strata_save_hot_locked("idle", auth, slot=slot)
         warm_rebalance_locked()
         cold_cleanup_locked()
     except Exception as e:
@@ -1361,7 +1597,10 @@ def maintenance_loop():
 def strata_slots_view():
     """Fast metadata-only snapshot for GET /v1/slots (never touches the engine)."""
     with _mlock:
+        batch = _strata_batch()
         hot = {k: v for k, v in STRATA["hot"].items() if k != "snap"}
+        hots = [{kk: vv for kk, vv in h.items() if kk != "snap"}
+                for h in (STRATA.get("hots") or [])]
         warm = [dict(v) for v in STRATA["warm"].values()]
         cold = [dict(v) for v in STRATA["cold"].values()]
         stats = dict(_state["stats"])
@@ -1370,6 +1609,14 @@ def strata_slots_view():
         capable = bool(STRATA.get("capable"))
         why = STRATA.get("why")
         esd = STRATA.get("engine_slot_dir")
+        n_slots = int(STRATA.get("n_slots") or 0)
+    with _slot_lock:
+        busy = list(_slot_rsv["busy"])
+        owner = list(_slot_rsv["owner"])
+    slots = [{"slot": i, "busy": bool(busy[i]) if i < len(busy) else False,
+              "owner": owner[i] if i < len(owner) else None,
+              "key": (hots[i].get("key") if i < len(hots) else None)}
+             for i in range(max(len(hots), len(busy)))]
     return {
         "mode": "strata-auto-kv",
         "upstream": "strata",
@@ -1378,7 +1625,11 @@ def strata_slots_view():
         "capable_why": why,
         "engine_slot_dir": esd,
         "model_fp": fp,
+        "batch": batch,
+        "n_slots": n_slots if batch else 1,
         "hot": hot,
+        "hots": hots,
+        "slots": slots,
         "warm": warm,
         "cold": cold,
         "stats": stats,
@@ -1405,11 +1656,14 @@ def strata_slots_view():
             "warm_idle_demote": WARM_IDLE_DEMOTE_SEC > 0,
             "similarity_match": True,
             "idle_autosave": True,
-            "agent_isolation": "single hot slot; stored slots keyed by modelFp + stable prefix",
+            "agent_isolation": (("%d concurrent hot slots (the engine's --batch slots); " % n_slots) if batch
+                                else "single hot slot; ") + "stored slots keyed by modelFp + stable prefix",
             "prefix_reuse": "restore brings the session back; engine prefills only the divergent tail",
-            "engine_note": ("session files work for single-card, layer-split dual-card and peer dual-card presets; "
-                            "a slot saved on one card layout is re-carved on restore for the other; "
-                            "parallel/batch presets still refuse them"),
+            "concurrency": ("%d engine batch slots: up to %d requests run together, more wait in the slot queue"
+                            % (n_slots, n_slots)) if batch else "one request at a time (engine --batch off)",
+            "engine_note": ("session files work for single-card, layer-split dual-card, peer dual-card and "
+                            "batch (--batch N, 2026-12-21 route B: one session file per engine slot) presets; "
+                            "a slot saved on one card layout is re-carved on restore for the other"),
         },
     }
 
@@ -1504,34 +1758,41 @@ class Handler(BaseHTTPRequestHandler):
             if _state.get("kind") != "strata":
                 return self._send(200, {"saved": False, "why": "not strata"})
             with _lock:
-                ok, why = strata_save_hot_locked("presave", self._auth())
+                ok, why, nsaved = strata_save_all_hots_locked("presave", self._auth())
                 with _mlock:
                     hot = {k: v for k, v in STRATA["hot"].items() if k != "snap"}
+                    hots = [{kk: vv for kk, vv in h.items() if kk != "snap"}
+                            for h in (STRATA.get("hots") or [])]
                     nw = len(STRATA["warm"])
                     nc = len(STRATA["cold"])
-            return self._send(200, {"saved": bool(ok), "why": why, "hot": hot,
-                                    "warm": nw, "cold": nc})
+            return self._send(200, {"saved": bool(ok), "why": why, "slots_saved": nsaved,
+                                    "hot": hot, "hots": hots, "warm": nw, "cold": nc})
         if self.path == "/v1/slots/archive":
-            # stop-time one-shot: save the hot slot, then move every warm (RAM) slot to the cold (SSD) tier.
-            # the service stop hook calls this before stopping the engine (and on host shutdown).
+            # stop-time one-shot: save the hot slot(s), then move every warm (RAM) slot to the cold (SSD) tier.
+            # call this before stopping the engine (see examples/stop-hook.sh).
             if _state.get("kind") != "strata":
                 return self._send(200, {"saved": False, "archived": 0, "why": "not strata"})
             with _lock:
-                ok, why = strata_save_hot_locked("archive", self._auth())
+                ok, why, nsaved = strata_save_all_hots_locked("archive", self._auth())
                 moved = archive_warm_locked("archive_stop")
                 with _mlock:
                     nw = len(STRATA["warm"])
                     nc = len(STRATA["cold"])
                     stats = {k: _state["stats"].get(k) for k in ("demotions", "promotions")}
-            return self._send(200, {"saved": bool(ok), "why": why, "archived": moved,
-                                    "warm": nw, "cold": nc, "stats": stats})
+            return self._send(200, {"saved": bool(ok), "why": why, "slots_saved": nsaved,
+                                    "archived": moved, "warm": nw, "cold": nc, "stats": stats})
         if self.path == "/v1/slots/evict":
             agents = load_agents()
             if _state.get("kind") == "strata":
                 with _lock:
-                    ok, why = strata_save_hot_locked("evict", self._auth())
+                    ok, why, nsaved = strata_save_all_hots_locked("evict", self._auth())
                     with _mlock:
-                        STRATA["hot"] = _empty_hot()
+                        if _strata_batch():
+                            STRATA["hots"] = [_empty_hot() for _ in (STRATA.get("hots") or [])]
+                            if STRATA["hots"]:
+                                STRATA["hot"] = STRATA["hots"][0]
+                        else:
+                            STRATA["hot"] = _empty_hot()
                     warm_rebalance_locked()
                     cold_cleanup_locked()
                     # force one cold eviction round if anything is still there
@@ -1646,14 +1907,28 @@ class Handler(BaseHTTPRequestHandler):
         stream = bool(req.get("stream"))
         auth = engine_auth(self._auth())
         snap = prompt_text(req["messages"])
-        _lock.acquire()
-        try:
+        with _lock:
             with _mlock:
                 _state["model_id"] = model_id
             _strata_sync_locked()
             key = strata_key(STRATA.get("fp") or model_fp() or "unknown",
                              req["messages"], session_hint)
-            ok, note, ratio = strata_prepare_locked(key, agent, snap, auth)
+        batch = _strata_batch()
+        slot = None
+        if batch:
+            # route B: one engine batch slot per request; requests beyond the slot count wait here (queue),
+            # and the server admits this request into the slot the proxy prepared (req["id_slot"]).
+            slot = strata_acquire_slot(key)
+            req["id_slot"] = slot
+        else:
+            _lock.acquire()
+        try:
+            if batch:
+                with _lock:
+                    prep = strata_prepare_locked(key, agent, snap, auth, slot=slot)
+            else:
+                prep = strata_prepare_locked(key, agent, snap, auth)
+            ok, note, ratio = prep
             if not ok:
                 return self._send(400, {"error": note, "agent": agent})
             try:
@@ -1668,6 +1943,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("connection", "close")
                 self.send_header("x-kvslot-agent", agent)
                 self.send_header("x-kvslot-note", urllib.parse.quote(note))
+                if slot is not None:
+                    self.send_header("x-kvslot-slot", str(slot))
                 self.end_headers()
                 try:
                     while True:
@@ -1681,7 +1958,11 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     conn.close()
                     self.close_connection = True
-                strata_after_request_locked(key, note, auth=auth)
+                if batch:
+                    with _lock:
+                        strata_after_request_locked(key, note, auth=auth, slot=slot)
+                else:
+                    strata_after_request_locked(key, note, auth=auth)
                 return
             payload = resp.read()
             status = resp.status
@@ -1707,16 +1988,25 @@ class Handler(BaseHTTPRequestHandler):
                         timings = (json.loads(payload or b"{}").get("timings") or None)
                 except Exception as e:
                     return self._send(502, {"error": f"upstream failed: {e!r}", "slot_note": note})
-            strata_after_request_locked(key, note, timings, status, auth=auth)
+            if batch:
+                with _lock:
+                    strata_after_request_locked(key, note, timings, status, auth=auth, slot=slot)
+            else:
+                strata_after_request_locked(key, note, timings, status, auth=auth)
             self.send_response(status)
             self.send_header("content-type", resp.getheader("content-type", "application/json"))
             self.send_header("x-kvslot-agent", agent)
             self.send_header("x-kvslot-note", urllib.parse.quote(note))
+            if slot is not None:
+                self.send_header("x-kvslot-slot", str(slot))
             self.send_header("content-length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
         finally:
-            _lock.release()
+            if batch:
+                strata_release_slot(slot)
+            else:
+                _lock.release()
 
 
 class ProxyServer(ThreadingHTTPServer):
