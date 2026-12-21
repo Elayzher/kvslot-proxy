@@ -220,7 +220,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ### Measured results
 
-Not a benchmark — measurements on Ubuntu, 2× V100 16GB, X99, 125 GB DDR3, Strata 0.2.31, FP16 KV.
+Not a benchmark — measurements on the reference machine in [Appendix A](#appendix-a-reference-setup) (2× V100 16GB, single slot, FP16 KV, Strata 0.2.31).
 
 | What | Result |
 |---|---|
@@ -287,3 +287,42 @@ Tested with an off-the-shelf `llama-server` (CPU, 0.5B model, isolated ports 180
 - Apply patches with `git apply -p1` (or `patch -p1`) inside a Strata 0.2.31 source tree.
 - This repository: MIT (`LICENSE`).
 - Engine: [Strata](https://github.com/Niko1221/Strata) by Niko1221 and contributors. Ideas from LMCache, SGLang HiCache, and llama.cpp's `--cache-ram` and slot save/restore informed the design.
+
+## Appendix A. Reference setup
+
+### A.1 Machine, engine and current architecture
+
+| Item | Value |
+|---|---|
+| CPU / RAM | Intel Xeon E5-2686 v4 (18 cores / 36 threads); 125 GB; `/dev/shm` 63 GB |
+| GPUs | 2× Tesla V100-SXM2-16GB, driver 580.196.07; NVLink reported inactive (layer split runs over PCIe) |
+| OS / CUDA | Ubuntu 24.04.5 LTS, kernel 6.8.0-155; nvcc 12.0 |
+| Engine | Strata 0.2.31 (engine 0.1.74), arch `qwen4exp_q4_lite` |
+| Current architecture | one hot session in VRAM; `kvslot-proxy` three-tier slots (HOT VRAM / WARM `/dev/shm/kvslots` / COLD `~/models/slots-ssd`); engine `--prompt-cache 24 --prompt-cache-spread` |
+| Model (current) | Qwen4-35B-A3B UD-Q8, model id `qwen4-35b-a3b-ud-q8` (trunk40 q8 + PLE q8 + expert-profile + MTP runtime) |
+| Engine flags (current) | `--max-context 1048576 --kv fp16 --kv-resident 20480 --prefill 2048 --prefill-pipe 1024 --pipeline-windows 2 --spec 4 --prompt-cache 24 --prompt-cache-spread --conversation-cache-mib 32000 --expert-cache auto --vram-reserve-mib 300 --ple-io ram --layer-split auto --vision` |
+| Proxy flags | `UPSTREAM_PORT=8081`, `MIN_COLD_TOKENS=512`, WARM budget 40 GiB (reserve 8 GiB), idle save 120 s |
+
+### A.2 Presets and measured speed
+
+Local figures: 7.2K-token prompt (random nonce), thinking on, 200 output tokens, temperature 0, 2 warm + 5 runs, median. Client figures (client chapter): 11,000-character real chapter over the network, 5 runs, median.
+
+| Preset | Model / KV | Layout and key flags | Decode tok/s | Prefill tok/s | Notes |
+|---|---|---|---:|---:|---|
+| Plan 1 `qwen4` (current) | Qwen4-35B-A3B UD-Q8, 1M FP16 KV | 2 cards, layer split auto [0,1]; `--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4` | **163.0** | **1528.5** | client chapter 123.8 / 1651.4; draft accept 64.1%; hard-16 quality 15/16 |
+| Plan 2 `qwen4-single` | same | 1 card `--gpu 1` (x16) | **89.1** | **1106.1** | client 74.6 / 1205.6; 64.8% |
+| Plan 3 `qwen38` | Qwen3.8-Flash-Next IQ4_XS, 256K FP16 KV | 2 cards, peer [1,0]; `--prefill 8192` | **63.5** | **1600.7** | client 61.1 / 1663.3; 68.9%; 16/16 |
+| Plan 4 `qwen38-single` | same | 1 card `--gpu 1` (x16), no peer | **46.5** | **1311.3** | client 44.9 / 1418.3; 64.4% |
+| Q4 single (earlier, 12-15/18) | Qwen4-35B-A3B AD-Q4_K_M (q4_lite), 512K int8 KV | 1 card `--gpu 1`; `--prefill 4096 --kv-resident 20480 --spec 4` | **145.9** | **2477.9** | official bench (32K ctx): chat 135.7 / agent 152.0; 4K 2435, 16K 2771; draft 57.0% |
+| Q4 dual (earlier, 12-18) | same | 2 cards, layer split; `--kv int8 --spec 4` | **155.8–164.3** | **2835–3202** | 1 warm + 3 runs; peer mode 128.2 / 2470.3 |
+
+The two Q4 rows were measured earlier with a shorter harness (1 warm + 3 runs, 7.9K prompt) and different context settings (512K / 1M), so read them as the same ballpark rather than exact peers of the four presets: Q4 matches Q8 on decode and is faster on prefill (int8 KV, smaller pack, `--prefill 4096`).
+
+### A.3 How the latency rows were measured
+
+| Item | Value |
+|---|---|
+| Workload | append-only history (assistant reply + new user turn each round), so prompts really share a prefix |
+| Request | `chat_template_kwargs.enable_thinking=false`, temperature 0, `max_tokens` 16, non-streaming; wall clock measured at the client |
+| Isolation | baseline and proxy use different prompt prefix tags, so engine-side in-memory checkpoints do not leak between the two runs |
+| Slot file sizes | 4.1K tokens → 230,818,728 B; 18.2K tokens → 367,682,112 B |

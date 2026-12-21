@@ -220,7 +220,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ### 实测结果
 
-不是跑分，只是这台机器上的记录（Ubuntu、双 V100 16GB、X99、125 GB DDR3、Strata 0.2.31、FP16 KV）：
+不是跑分，只是参考配置（见文末附录 A：双 V100 16GB、单槽、FP16 KV、Strata 0.2.31）上的记录：
 
 | 项目 | 结果 |
 |---|---|
@@ -289,3 +289,42 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 - 在 Strata 0.2.31 源码树内用 `git apply -p1`（或 `patch -p1`）打补丁。
 - 本仓库代码：MIT（见 `LICENSE`）。
 - 引擎：[Strata](https://github.com/Niko1221/Strata)，作者 Niko1221 与贡献者。设计参考了 LMCache、SGLang HiCache 以及 llama.cpp 的 `--cache-ram` 与槽存取。
+
+## 附录 A · 参考配置（测试机与参数）
+
+### A.1 机器、引擎与现有架构
+
+| 项目 | 值 |
+|---|---|
+| CPU / 内存 | Intel Xeon E5-2686 v4（18 核 36 线程）；125 GB；`/dev/shm` 63 GB |
+| GPU | 2× Tesla V100-SXM2-16GB，驱动 580.196.07；NVLink 报未启用（layer split 走 PCIe） |
+| 系统 / CUDA | Ubuntu 24.04.5 LTS，内核 6.8.0-155；nvcc 12.0 |
+| 引擎 | Strata 0.2.31（engine 0.1.74），arch `qwen4exp_q4_lite` |
+| 现有架构 | 显存里一个热会话；`kvslot-proxy` 三层 KV 槽（热 显存 / 温 `/dev/shm/kvslots` / 冷 `~/models/slots-ssd`）；引擎 `--prompt-cache 24 --prompt-cache-spread` |
+| 模型（现役） | Qwen4-35B-A3B UD-Q8，model id `qwen4-35b-a3b-ud-q8`（trunk40 q8 + PLE q8 + expert-profile + MTP runtime） |
+| 引擎参数（现役） | `--max-context 1048576 --kv fp16 --kv-resident 20480 --prefill 2048 --prefill-pipe 1024 --pipeline-windows 2 --spec 4 --prompt-cache 24 --prompt-cache-spread --conversation-cache-mib 32000 --expert-cache auto --vram-reserve-mib 300 --ple-io ram --layer-split auto --vision` |
+| 代理参数 | `UPSTREAM_PORT=8081`、`MIN_COLD_TOKENS=512`、温层预算 40 GiB（保留 8 GiB）、空闲 120 秒自动存槽 |
+
+### A.2 方案预设与实测速度
+
+本机口径：7.2K token 提示词（带随机 nonce）、开思考、生成 200 token、temperature 0，2 暖 + 5 跑取中位。客户端口径（客户端章节）：另一台客户端发起、11000 字真实章节、5 跑取中位。
+
+| 预设 | 模型 / KV | 布局与关键参数 | decode token/s | prefill token/s | 备注 |
+|---|---|---|---:|---:|---|
+| 方案一 `qwen4`（现役） | Qwen4-35B-A3B UD-Q8，1M FP16 KV | 双卡 layer split auto [0,1]；`--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4` | **163.0** | **1528.5** | 客户端章节 123.8 / 1651.4；草稿接受 64.1%；hard 16 题 15/16 |
+| 方案二 `qwen4-single` | 同上 | 单卡 `--gpu 1`（x16） | **89.1** | **1106.1** | 客户端 74.6 / 1205.6；64.8% |
+| 方案三 `qwen38` | Qwen3.8-Flash-Next IQ4_XS，256K FP16 KV | 双卡 peer [1,0]；`--prefill 8192` | **63.5** | **1600.7** | 客户端 61.1 / 1663.3；68.9%；16/16 |
+| 方案四 `qwen38-single` | 同上 | 单卡 `--gpu 1`（x16），无 peer | **46.5** | **1311.3** | 客户端 44.9 / 1418.3；64.4% |
+| Q4 单卡（历史，12-15/18） | Qwen4-35B-A3B AD-Q4_K_M（q4_lite），512K int8 KV | 单卡 `--gpu 1`；`--prefill 4096 --kv-resident 20480 --spec 4` | **145.9** | **2477.9** | 官方 bench（32K ctx）：chat 135.7 / agent 152.0；4K 2435、16K 2771；草稿 57.0% |
+| Q4 双卡（历史，12-18） | 同上 | 双卡 layer split；`--kv int8 --spec 4` | **155.8–164.3** | **2835–3202** | 1 暖 + 3 跑；peer 模式 128.2 / 2470.3 |
+
+两行 Q4 是更早用较短流程测的（1 暖 + 3 跑、7.9K 提示），上下文设置也不同（512K / 1M），只能当作同一量级参考，不是四档预设的严格对照：Q4 的 decode 与 Q8 相当，prefill 更高（int8 KV、包更小、`--prefill 4096`）。
+
+### A.3 时延数据的测法
+
+| 项目 | 值 |
+|---|---|
+| 负载 | 对话历史逐轮追加（assistant 回复 + 新 user 消息），保证提示词真有共同前缀 |
+| 请求 | `chat_template_kwargs.enable_thinking=false`、temperature 0、`max_tokens` 16、非流式；时延为客户端 wall clock |
+| 隔离 | baseline 与代理使用不同的提示词前缀 tag，避免引擎内存中的检查点在两次测试间串扰 |
+| 槽文件实测大小 | 4.1K token → 230,818,728 B；18.2K token → 367,682,112 B |
