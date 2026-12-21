@@ -283,7 +283,7 @@ True concurrency was tried as batch slots and lost to a single slot on both V100
 
 | Setup | Single-stream decode (tok/s) | Two streams combined (tok/s) | Cold prefill (tok/s) | Expert cache | Notes |
 |---|---:|---:|---:|---|---|
-| Dual-card single slot (Plan 1) | 127–133 | — (serial) | 1358–1587 (15.6K) | 3276 / 10.20 GiB | reference config; 7.2K bench 163.0 / 1528.5 |
+| Dual-card single slot (Plan 1) | 127–133 | — (serial) | 1358–1587 (15.6K) | 3276 / 10.20 GiB | reference config; 7.2K bench 161.9 / 1522.4 |
 | Dual-card batch slots N=2 (`"parallel": 2`, `--batch-mtp`, `patches/0002`) | 70–78 | 97–114 | 745–796 (15.6K) | 2599 (CUDA0) / 8.09 GiB | host RAM +48 GB |
 | Single-card Plan 2 (`--gpu 1`) | 89.1 | — (serial) | 1106.1 (7.2K) | 1947 / 6.06 GiB | control baseline |
 | Single-card Plan 2 + `--batch 2` (control) | 46.2 | 58.7 | 304.2 (7.2K) / 360 (15.8K cold) | 963 / 3.00 GiB | only added `--batch 2 --batch-mtp --batch-groups 1`; chunk 4096 → 512, 93.8% of routes to CPU |
@@ -345,12 +345,14 @@ Local figures: 7.2K-token prompt (random nonce), thinking on, 200 output tokens,
 
 | Preset | Model / KV | Layout and key flags | Decode tok/s | Prefill tok/s | Notes |
 |---|---|---|---:|---:|---|
-| Plan 1 (dual-card, layer split) | 35B-A3B MoE, Q8 weights, 1M FP16 KV | 2 cards, layer split auto [0,1]; `--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4` | **163.0** | **1528.5** | draft accept 64.1% |
-| Plan 2 (single card) | same | 1 card `--gpu 1` (x16) | **89.1** | **1106.1** | 64.8% |
-| Plan 3 (dual-card peer) | MoE, IQ4_XS weights, 256K FP16 KV | 2 cards, peer [1,0]; `--prefill 8192` | **63.5** | **1600.7** | 68.9% |
-| Plan 4 (single card) | same | 1 card `--gpu 1` (x16), no peer | **46.5** | **1311.3** | 64.4% |
+| Plan 1 (dual-card, layer split) | 35B-A3B MoE, Q8 weights, 1M FP16 KV | 2 cards, layer split auto [0,1]; `--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4` | **161.9** | **1522.4** | draft accept 63.8% |
+| Plan 2 (single card) | same | 1 card `--gpu 1` (x16) | **88.8** | **1103.1** | 62.2% |
+| Plan 3 (dual-card peer) | MoE, IQ4_XS weights, 256K FP16 KV | 2 cards, peer [1,0]; `--prefill 8192` | **67.9** | **1600.6** | 69.1% |
+| Plan 4 (single card) | same | 1 card `--gpu 1` (x16), no peer | **47.4** | **1311.1** | 73.9% |
 | Q4 single (earlier, 12-15/18) | 35B-A3B MoE, Q4_K_M weights, 512K int8 KV | 1 card `--gpu 1`; `--prefill 4096 --kv-resident 20480 --spec 4` | **145.9** | **2477.9** | official bench (32K ctx): chat 135.7 / agent 152.0; 4K 2435, 16K 2771; draft 57.0% |
 | Q4 dual (earlier, 12-18) | same | 2 cards, layer split; `--kv int8 --spec 4` | **155.8–164.3** | **2835–3202** | 1 warm + 3 runs; peer mode 128.2 / 2470.3 |
+
+The four preset rows are the 2026-12-21 re-measurement; the 12-19 first run gave 163.0 / 1528.5 (draft 64.1%), 89.1 / 1106.1 (64.8%), 63.5 / 1600.7 (68.9%), 46.5 / 1311.3 (64.4%). Plan 1 measured 152.3 and 161.9 across two runs (runs 140.6–172.8), within noise of the first run; Plans 3 and 4 decode a little higher than first run (+7% / +2%); prefill is within ±1% on all four; draft acceptance moves by about ±4 points.
 
 The two Q4 rows were measured earlier with a shorter harness (1 warm + 3 runs, 7.9K prompt) and different context settings (512K / 1M), so read them as the same ballpark rather than exact peers of the four presets: Q4 matches Q8 on decode and is faster on prefill (int8 KV, smaller pack, `--prefill 4096`).
 

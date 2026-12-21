@@ -131,7 +131,7 @@ scaling factor. The loss is in the baseline, not in the scaling.
 
 ## 试了什么
 
-Strata 0.2.31 打上 `patches/0002-batch-slot-session.patch`（会话存取按批槽进行）；双 V100 16GB、layer split、`"parallel": 2`、`--batch-mtp --batch-groups 1`、`--prompt-cache 24 --prompt-cache-spread`，每槽 1M FP16 KV；代理每个批槽各维护一个热会话，多余请求排队等空槽。另外做了单卡控制变量：方案二配置原样（`--gpu 1`，同样参数、一份 1M FP16 KV），同一二进制只加 `--batch 2 --batch-mtp --batch-groups 1`，只改一个变量。
+Strata 0.2.31 打上 `patches/0002-batch-slot-session.patch`（会话存取按批槽进行）；双 V100 16GB、layer split、`"parallel": 2`、`--batch-mtp --batch-groups 1`、`--prompt-cache 24 --prompt-cache-spread`，每槽 1M FP16 KV；代理每个批槽各维护一个热会话，多余请求排队等空槽。另外做了单卡控制变量：单卡预设配置原样（`--gpu 1`，同样参数、一份 1M FP16 KV），同一二进制只加 `--batch 2 --batch-mtp --batch-groups 1`，只改一个变量。
 
 ## 有效的部分
 
@@ -155,11 +155,11 @@ Strata 0.2.31 打上 `patches/0002-batch-slot-session.patch`（会话存取按�
 
 单发掉约 40%，双发合计只相当于单槽一路，冷 prefill 约减半。
 
-## 单卡控制变量（同一二进制，方案二配置 + `--batch 2`）
+## 单卡控制变量（同一二进制，单卡配置 + `--batch 2`）
 
-为了把“双卡/补丁/代理”与“批路径本身”分开，同一二进制只跑一张卡（方案二配置，仅 GPU1，1M FP16 KV），只加 `--batch 2 --batch-mtp --batch-groups 1`。输入：7.2K token 提示、开思考、输出 200 token、temperature 0；单流 = 1 暖 + 3 跑；双并发 = 3 轮、两线程同时发新的 7.2K 提示；冷 prefill = 15.8K token 提示、输出 8 token、不思考、2 跑。
+为了把“双卡/补丁/代理”与“批路径本身”分开，同一二进制只跑一张卡（单卡预设，仅 GPU1，1M FP16 KV），只加 `--batch 2 --batch-mtp --batch-groups 1`。输入：7.2K token 提示、开思考、输出 200 token、temperature 0；单流 = 1 暖 + 3 跑；双并发 = 3 轮、两线程同时发新的 7.2K 提示；冷 prefill = 15.8K token 提示、输出 8 token、不思考、2 跑。
 
-| 指标 | 方案二单槽 | 方案二 + `--batch 2` |
+| 指标 | 单卡单槽 | 单卡 + `--batch 2` |
 |---|---|---|
 | 单流 decode | 89.1 token/s | **46.2** token/s（46.2 / 46.2 / 45.7） |
 | 单流 prefill（7.2K） | 1106.1 token/s | **304.2** token/s（300.3 / 304.2 / 305.8） |
