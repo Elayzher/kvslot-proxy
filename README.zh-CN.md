@@ -15,7 +15,7 @@
 | **能干什么** | 会话空闲或被顶掉时把当前 KV 缓存存成槽；新请求来了挑最匹配的槽恢复；管理**热（显存）/ 温（内存）/ 冷（SSD）**三层，带预算和清理。 |
 | **为什么这样做** | 家用服务器的显存买不起批处理引擎那种并发；把并发放到会话层，显存专供一段长上下文，而便宜的 DDR3 内存能常驻几十个长上下文槽。 |
 | **跑在哪** | Ubuntu、双 V100 16GB、X99 主板、125 GB DDR3、Strata 0.2.31。单机验证，不是生产级软件。 |
-| **兼容引擎** | **Strata**（0.2.31，Linux/CUDA）：三层槽全部功能，单卡、layer-split、peer 双卡都支持；打上批槽补丁（`patches/0002`）后每个批槽各有一个热槽，可真并发。**llama.cpp `llama-server`**：老路径已实测可用（单热槽 + 存/取到磁盘槽，无温层）。 |
+| **兼容引擎** | **Strata**（0.2.31，Linux/CUDA）：三层槽全部功能，单卡、layer-split、peer 双卡都支持。批槽（`patches/0002`）是实验功能：正确性可用，但实测吞吐没有提升（见下文与 `docs/attempt-batch-slots-20261221.md`）。**llama.cpp `llama-server`**：老路径已实测可用（单热槽 + 存/取到磁盘槽，无温层）。 |
 
 **关键数字**（同机实测；除注明外提示词约 10K token）：
 
@@ -148,11 +148,11 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | 双卡两种跑法 | 按层拆分（`--layer-split`）和 peer（从卡只缓存专家权重、K/V 全在主卡）两种双卡方案都支持、都已实测。双卡会话文件是 v2 分阶段镜像（我们 12-20 的引擎改动），换别的 Strata 构建时确认带上 |
 | 单卡 ↔ 双卡互认 | 需要 `patches/0001-cross-topology-session-reshape.patch`（按 0.2.31 源码制作，其它版本可能要重做） |
 | 跨槽复用 | 按检查点，槽文件只带一个检查点（见下文「踩过的坑」） |
-| 批槽（并行槽） | 需要 `patches/0002-batch-slot-session.patch`：`"parallel": N`（或 `--batch N`）时代理给每个批槽各维护一个热会话，最多 N 个不同会话在显存里真并发，超出的请求排队等空槽。没打补丁的引擎在 `--batch` 下拒绝会话存取，代理就退回原来「被判为不支持」的行为 |
+| 批槽（并行槽） | **实验功能：能跑，但我们实测没有更快。** 打上 `patches/0002-batch-slot-session.patch`、配 `"parallel": N`（或 `--batch N`）后，代理给每个批槽各维护一个热会话，最多 N 个会话在显存里并发，超出的请求排队等空槽。但在双 V100 机器上，单发速度和双发总吞吐都不如单槽方案，所以默认仍是单槽。实测数据见 [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md)。没打补丁的引擎在 `--batch` 下拒绝会话存取，代理退回「被判为不支持」的老行为 |
 | 被拒绝的预设 | 没配 `slot_save_path` 的、模型名以 `hy4-flash` 开头的，以及没打批槽补丁却带并行/批处理参数的预设 |
 | llama.cpp | 老路径可用（已用 `llama-server` + 0.5B 模型实测）：一个热槽 + `--slot-save-path` 存/取 + 磁盘槽 LRU；没有温层（存下来的槽直接落盘），三层槽还没接 |
 
-**批槽真并发（2026-12-21）**：现役机 `"parallel": 2`（双 V100 16GB，`--batch-mtp --batch-groups 1`），代理在显存里同时保两段热会话。实测：两路各生成 300 token 同时跑，总共 6.9 秒（各约 46–49 token/s）；三路请求时第三路排队约 5.5 秒等空槽；两槽都满时第三段会话把旧槽存进温层（约 0.4 秒），之后恢复 `cache_n 914`、prefill 162 毫秒。单发不变（同会话续写走热命中，prompt 15 token）。槽文件仍落在同一个 `slot_save_path`、同一套 `kvslot-<key>.bin` 命名；单卡布局存的槽能恢复到批槽，反之亦然。空闲自动保存、`presave`/`archive`/`evict` 都按槽逐个处理（只存不少于 `MIN_COLD_TOKENS` token 的槽）。
+**批槽尝试与结果（2026-12-21）**：我们在双 V100 16GB 上试了 `"parallel": 2`（`--batch-mtp --batch-groups 1`），每个批槽各配一个热会话。机制本身是通的——两路各 300 token 同时生成，总共 6.9 秒；第三路排队约 5.5 秒；被挤掉的槽约 0.4 秒存进温层，之后恢复 `cache_n 914`、prefill 162 毫秒；槽文件与单槽布局互通。**但速度不及预期**：单发 decode 约 70–78 token/s（单槽约 127–133），双发合计约 97–114 token/s，15.6K 冷 prefill 降到约 745–796 token/s（单槽约 1358–1587），宿主内存还多占约 48 GB。**目前不确定这是补丁/代理按槽处理的问题，还是该引擎批调度本身的每窗口固定开销**；引擎日志显示后者至少占一部分。因此**不推荐作为默认配置**，现役仍用单槽；补丁与代理的批槽支持保留供继续实验。完整数据与三条候选原因见 [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md)。空闲自动保存、`presave`/`archive`/`evict` 都按槽逐个处理（只存不少于 `MIN_COLD_TOKENS` token 的槽）。
 
 **llama.cpp 实测（2026-12-21）**：拿现成的 `llama-server` 在独立端口（18000 / 18081）、临时
 目录、CPU 跑 0.5B 小模型，没碰现役配置。四轮请求：切换 agent 时自动保存槽（约 18 MB /
@@ -290,7 +290,7 @@ flowchart TB
   `llama-server` 上游走的是较简单的老路径：一个热槽 + 用 llama.cpp 自带的
   `/slots/:id?action=save|restore|erase` 手动存取 + 冷层 LRU。把三层槽也接到 llama.cpp
   还没做。
-- **热槽：单槽或每批槽一个**：单槽引擎仍是请求串行；打上批槽补丁（`patches/0002`）后有 N 个热槽、最多 N 个请求真并发，再多就排队等空槽。
+- **热槽：默认单槽；每批槽一个仅作实验**：单槽引擎仍是请求串行；打上 `patches/0002` 并配 `"parallel": N` 后有 N 个热槽、最多 N 个请求并发，机制可用，但实测比单槽慢（见 `docs/attempt-batch-slots-20261221.md`）。
 - **跨卡型复用**（单卡存的会话给双卡恢复，反之亦然）需要打 `patches/` 里的引擎补丁，
   原版 Strata 还没有。还没提交给上游，如果开了 issue/PR 会在这里补链接。
 - **恢复是按检查点的**：保存的槽只带一个检查点，匹配上的槽可能一个 token 都复用不了（如
@@ -303,8 +303,9 @@ flowchart TB
 
 - `patches/0001-cross-topology-session-reshape.patch`、`patches/0002-batch-slot-session.patch`：
   对 Strata 自身代码的修改（Strata 为 MIT 许可，见 `LICENSE-Strata` 与 `patches/NOTICE.md`）。
-  `0002` 让会话存取按批槽进行（`SAVE <slot> <path>` / `RESTORE <slot> <path>`、
-  `/slots/<n>?action=save|restore`、聊天请求可选 `id_slot`），代理才能给每个批槽各养一个热会话。
+  `0002` 是实验性改动，让会话存取按批槽进行（`SAVE <slot> <path>` / `RESTORE <slot> <path>`、
+  `/slots/<n>?action=save|restore`、聊天请求可选 `id_slot`），代理借此给每个批槽各养一个热会话；
+  保留它是为了复现和继续调优，不是推荐配置（见 `docs/attempt-batch-slots-20261221.md`）。
 - 本仓库代码：MIT（见 `LICENSE`）。
 
 ## 致谢
