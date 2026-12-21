@@ -283,7 +283,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 | 配置 | 单流 decode token/s | 双并发合计 token/s | 冷 prefill token/s | 专家缓存 | 备注 |
 |---|---:|---:|---:|---|---|
-| 双卡单槽（方案一） | 127–133 | —（串行） | 1358–1587（15.6K） | 3276 / 10.20 GiB | 参考配置；7.2K 基准口径 161.9 / 1522.4 |
+| 双卡单槽（方案一） | 127–133 | —（串行） | 1358–1587（15.6K） | 3276 / 10.20 GiB | 参考配置；7.2K 基准口径 180.3 / 1515.2（现行配置见 A.2） |
 | 双卡批槽 N=2（`"parallel": 2`、`--batch-mtp`、`patches/0002`） | 70–78 | 97–114 | 745–796（15.6K） | 2599（CUDA0）/ 8.09 GiB | 宿主内存 +48 GB |
 | 单卡方案二（`--gpu 1`） | 89.1 | —（串行） | 1106.1（7.2K） | 1947 / 6.06 GiB | 对照基线 |
 | 单卡方案二 + `--batch 2`（控制变量） | 46.2 | 58.7 | 304.2（7.2K）/ 360（15.8K 冷） | 963 / 3.00 GiB | 只加 `--batch 2 --batch-mtp --batch-groups 1`；chunk 4096 → 512，93.8% 路由落 CPU |
@@ -292,7 +292,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 - 单卡那行是控制变量：同一配置只加 `--batch 2`，专家缓存 1947 → 963 slots，93.8% 路由条目落 CPU（`CPU experts` 20.7 ms/窗口，占 29.5 ms 窗口的 70%），prefill chunk 4096 → 512；双并发时引擎日志里没有 2 行批窗口，两路是时间片交错（11.2 与 47.5 token/s）。
 - 双卡：每窗口 9–12 ms 固定开销（commit + emit + adapt wait）未与计算重叠；第二热槽占 3.95 GiB 显存，专家缓存 3276 → 2599 slots（CUDA0），KV 显存命中 99.6–99.8% → 约 80%。
-- 结论：两张 16GB 卡上，第二条 1M 热槽的代价（3.95 GiB 显存、每槽 20 GB 宿主内存）大于并发收益；所以保留单热槽 + 换槽，不提供并发加速。完整数据见 [7.1](#71-批槽并行槽实验非默认2026-12-21) 与 [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md)。
+- 结论：两张 16GB 卡上，第二条 1M 热槽的代价（3.95 GiB 显存、每槽 20 GB 宿主内存）大于并发收益；所以保留单热槽 + 换槽，不提供并发加速。完整数据见 [7.1](#71-批槽并行槽实验非默认2026-12-21) 与 [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md)。表中批槽与控制变量数据来自当天批槽实验的配置（当时未加 `--spec-min-p 0.5`），与 A.2 现行配置差约 5–11%，不影响批槽不如单槽的结论。
 
 ## 6. 限制
 
@@ -335,8 +335,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | 系统 / CUDA | Ubuntu 24.04.5 LTS，内核 6.8.0-155；nvcc 12.0 |
 | 引擎 | Strata 0.2.31（engine 0.1.74） |
 | 部署形态 | 显存里一个热会话；`kvslot-proxy` 三层 KV 槽（热 显存 / 温 `/dev/shm/kvslots` / 冷 `~/models/slots-ssd`）；引擎 `--prompt-cache 24 --prompt-cache-spread` |
-| 模型（测试机） | 35B-A3B MoE，Q8 权重，1M FP16 KV（含 MTP 草稿头） |
-| 引擎参数（测试机） | `--max-context 1048576 --kv fp16 --kv-resident 20480 --prefill 2048 --prefill-pipe 1024 --pipeline-windows 2 --spec 4 --prompt-cache 24 --prompt-cache-spread --conversation-cache-mib 32000 --expert-cache auto --vram-reserve-mib 300 --ple-io ram --layer-split auto --vision` |
+| 模型（测试机） | 35B-A3B MoE，Q8 权重，1M FP16 KV（含 MTP 草稿头，草稿词表子集 106,299 token） |
+| 引擎参数（测试机） | `--max-context 1048576 --kv fp16 --kv-resident 20480 --prefill 2048 --prefill-pipe 1024 --pipeline-windows 2 --spec 4 --spec-min-p 0.5 --prompt-cache 24 --prompt-cache-spread --conversation-cache-mib 32000 --expert-cache auto --vram-reserve-mib 300 --ple-io ram --layer-split auto --vision` |
 | 代理参数 | `UPSTREAM_PORT=8081`、`MIN_COLD_TOKENS=512`、温层预算 40 GiB（保留 8 GiB）、空闲 120 秒自动存槽 |
 
 ### A.2 方案预设与实测速度
@@ -345,14 +345,14 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 | 预设 | 模型 / KV | 布局与关键参数 | decode token/s | prefill token/s | 备注 |
 |---|---|---|---:|---:|---|
-| 方案一（双卡 layer split） | 35B-A3B MoE，Q8 权重，1M FP16 KV | 双卡 layer split auto [0,1]；`--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4` | **161.9** | **1522.4** | 草稿接受 63.8% |
-| 方案二（单卡） | 同上 | 单卡 `--gpu 1`（x16） | **88.8** | **1103.1** | 62.2% |
+| 方案一（双卡 layer split） | 35B-A3B MoE，Q8 权重，1M FP16 KV | 双卡 layer split auto [0,1]；`--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4 --spec-min-p 0.5` | **180.3** | **1515.2** | 草稿接受 72.1% |
+| 方案二（单卡） | 同上 | 单卡 `--gpu 1`（x16），同样加 `--spec-min-p 0.5` | **93.7** | **1096.5** | 草稿接受 78.9% |
 | 方案三（双卡 peer） | MoE，IQ4_XS 权重，256K FP16 KV | 双卡 peer [1,0]；`--prefill 8192` | **67.9** | **1600.6** | 69.1% |
 | 方案四（单卡） | 同上 | 单卡 `--gpu 1`（x16），无 peer | **47.4** | **1311.1** | 73.9% |
 | Q4 单卡（历史，12-15/18） | 35B-A3B MoE，Q4_K_M 权重，512K int8 KV | 单卡 `--gpu 1`；`--prefill 4096 --kv-resident 20480 --spec 4` | **145.9** | **2477.9** | 官方 bench（32K ctx）：chat 135.7 / agent 152.0；4K 2435、16K 2771；草稿 57.0% |
 | Q4 双卡（历史，12-18） | 同上 | 双卡 layer split；`--kv int8 --spec 4` | **155.8–164.3** | **2835–3202** | 1 暖 + 3 跑；peer 模式 128.2 / 2470.3 |
 
-四行预设为 2026-12-21 重测结果；12-19 首测为 163.0 / 1528.5（草稿 64.1%）、89.1 / 1106.1（64.8%）、63.5 / 1600.7（68.9%）、46.5 / 1311.3（64.4%）。方案一两次重测为 152.3 与 161.9（单轮 140.6–172.8），与首测在噪声内；方案三、四 decode 略高于首测（+7% / +2%），prefill 四档均在 ±1% 内，各档草稿接受率有 ±4 个百分点的波动。
+四行预设为 2026-12-21 的最终结果。当天先按 12-19 的配置重测：方案一 152.3 / 161.9（两次，单轮 140.6–172.8）、方案二 88.8、方案三 67.9、方案四 47.4，与 12-19 首测（163.0 / 1528.5 草稿 64.1%、89.1 / 1106.1 64.8%、63.5 / 1600.7 68.9%、46.5 / 1311.3 64.4%）在噪声内；随后为方案一、二启用草稿头的 106,299 token 词表子集（含全部中日韩 token；草稿头每步读取 220.6 MiB，原为全词表）并加 `--spec-min-p 0.5`，重测得 180.3 / 1515.2（草稿接受 72.1%）与 93.7 / 1096.5（78.9%）。decode 较同日同配置高 11% / 5.5%，prefill 在 ±1% 内，草稿接受率提高约 10–17 个百分点；台架单次启动之间 decode 波动可达 ±8%，小差距按噪声看。
 
 两行 Q4 是更早用较短流程测的（1 暖 + 3 跑、7.9K 提示），上下文设置也不同（512K / 1M），只能当作同一量级参考，不是四档预设的严格对照：Q4 的 decode 与 Q8 相当，prefill 更高（int8 KV、包更小、`--prefill 4096`）。
 
