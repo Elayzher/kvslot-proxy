@@ -45,18 +45,39 @@
 
 ## 它是怎么工作的
 
+一次请求在代理里的走向：
+
+```mermaid
+flowchart TD
+    C["客户端（agent 框架、脚本、其它工具）<br/>OpenAI 兼容请求，可带 session id"] --> K["kvslot-proxy :8000<br/>算 key = 模型指纹 + 会话 id 或稳定前缀"]
+    K --> H{"和当前热槽是同一个 key？"}
+    H -->|"是（热命中）"| F["转发给引擎 :8081"]
+    H -->|"否"| S["先把热槽存进温层（switch）"]
+    S --> W{"温层里有精确 key<br/>或前缀相似度 ≥65% 的槽？"}
+    W -->|"有"| R["把该槽恢复到引擎"]
+    W -->|"没有"| D{"冷层（SSD）里有匹配的槽？"}
+    D -->|"有"| P["先提回温层，再恢复到引擎"]
+    D -->|"没有"| CS["冷启动：引擎从头 prefill 整段提示词"]
+    P --> R
+    R --> F
+    CS --> F
+    F --> O["流式返回答案"]
 ```
-客户端（agent 框架、脚本、其它工具）
-   │  OpenAI 兼容 HTTP，可选 session id
-   ▼
-kvslot-proxy :8000
-   │  key = 模型指纹 + 会话 id（或稳定前缀）
-   │  命中热槽 ───────────────────────────────► 直接转发
-   │  未命中 ─► 先存热槽（switch）─► 恢复最匹配的温/冷槽 ─► 转发
-   ▼
-Strata / llama-server :8081     单活跃会话 + 会话存取 API
-   ├── /dev/shm/kvslots    温层（内存，tmpfs）
-   └── ~/models/slots-ssd  冷层（SSD）
+
+槽在三层之间的流转：
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "热 HOT · 显存里的当前会话" as HOT
+    state "温 WARM · /dev/shm（内存）" as WARM
+    state "冷 COLD · SSD" as COLD
+
+    HOT --> WARM: 空闲 120 秒 / 别的会话来占热槽 / presave
+    WARM --> HOT: 下一个匹配的请求恢复它
+    WARM --> COLD: 停服归档 / 温层超预算（LRU）
+    COLD --> WARM: 恢复它时先拷回温层（promote）
+    COLD --> [*]: 过期（TTL）或按 LRU 清掉
 ```
 
 请求的 key = 模型指纹 + 客户端给的会话 id（请求体 `session` / `conversation_id` 或请求头
@@ -110,6 +131,43 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 5. 停引擎或关机前调 `POST /v1/slots/archive`（示例见 `examples/stop-hook.sh`）。
 
+## 兼容性与复现能力
+
+**代理本体：依赖很轻。** 一个 Python 文件，Python 3.8+，只用标准库——不用 pip 装包、不开子
+进程、不调外部命令。对系统的假设只在温层和预算上：温层默认在 `/dev/shm`（Linux 的 tmpfs，
+重启清空）；可用内存从 `/proc/meminfo` 读，读不到就只用静态预算；磁盘余量读不到就按冷层上限
+算。所以它不是只能在某台机器上跑，拷走就能用；只是在没有 `/dev/shm`、`/proc/meminfo` 的系统
+（macOS / Windows）上得把温层指到普通目录，内存水位保护也没了，而且没测过。
+
+**引擎侧才是挑环境的地方。**
+
+| 项目 | 现状 |
+|---|---|
+| 引擎版本 | 只在 Strata 0.2.31（engine 0.1.74）、Linux、CUDA 构建上测过。会话存取是引擎自带能力，代理只调它的 HTTP 接口 |
+| 双卡 layer-split | 本机双卡下的会话存取依赖我们 12-20 的引擎改动（会话文件 v2 分阶段镜像）；原版 Strata 在 layer-split 下未必能正常存/取 |
+| 单卡 ↔ 双卡互认 | 需要 `patches/0001-cross-topology-session-reshape.patch`（按 0.2.31 源码制作，其它版本可能要重做） |
+| 跨槽复用 | 按检查点，槽文件只带一个检查点（见下文「踩过的坑」） |
+| 被拒绝的预设 | `args` 里有 `--batch` / `--parallel` / `--slots` 的（并行/批量槽）、没配 `slot_save_path` 的、模型名以 `hy4-flash` 开头的 |
+| llama.cpp | 只有老路径（一个热槽 + 手动 save/restore + 冷层 LRU），三层槽还没接 |
+
+**复现时要按你的环境改的约定**（都在 `kvslot_proxy.py` 里，改动量很小）：
+
+- `PRESET_CFG`：预设名 → 配置文件（相对 `KV_MODELS_DIR`），默认是 Qwen 那几个
+  （`strata-qwen4/strata.json` 等）。换模型或换名字改这张表。
+- `KV_PRESET_FILE`（默认 `~/models/.model`）：里面写着当前预设名，读不到就用 `qwen4`。切换
+  脚本不写这个文件的话，设这个环境变量或直接改默认值。
+- 预设配置 JSON 只读这几个字段：`args`（判断有没有并行参数、取模型名）、`slot_save_path`、
+  `api_key`、`model_name`。不用 Strata 原样的 `strata.json` 的话，给一份同结构的文件即可。
+- 引擎日志：代理会去 `<配置目录>/logs/serve-8081.log` 末尾找 `slot save/restore on: <目录>`，
+  因为引擎实际用的槽目录可能和配置里写的不一样。日志文件名是写死的；你的启动脚本日志命名不
+  同，要么改 `_engine_logged_slot_dir()`，要么保证配置里的 `slot_save_path` 就是真实路径。
+- 不想让它自动猜：用 `UPSTREAM_KIND=strata`、`UPSTREAM_PORT=...` 显式指定。
+
+**结论**：代理本体容易搬；难搬的是引擎构建（Strata 0.2.31 + 本机双卡的引擎改动）和上面几处
+目录、命名约定。在一台新机器上复现：准备同样的 Strata 构建（或任意能存/取会话的版本），配一
+份 `strata.json` 同结构的预设配置，改 `PRESET_CFG` / `KV_PRESET_FILE` / 日志路径就能跑。单卡
++ 没改动过的原版 Strata 理论上也行（会话存取是引擎自带功能），但我们没在那套组合上实测。
+
 ## 踩过的坑与关键技术细节
 
 ### 复用是按检查点的，不是逐 token 的
@@ -135,6 +193,15 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   回铺开（近密远疏），往回改 N 个 token 大约重读 N。每个检查点约 118 MB 主机内存（6 → 24
   约 +2.1 GB）；只影响主机内存和拷贝，不影响模型吞吐。
 - 压缩请求踩中存活检查点时（39 万 token 那次）复用 389,532 token，重读 149（10 秒）。
+
+```mermaid
+flowchart TB
+    Q["一个往回改尾部 N 个 token 的请求<br/>（比如压缩）能从哪里续上？"]
+    Q --> A["默认 --prompt-cache 6，LRU 淘汰<br/>中段检查点被淘汰，请求末尾又早于<br/>还活着的那几个 → 退回根检查点"]
+    Q --> B["--prompt-cache 24 --prompt-cache-spread<br/>检查点从会话末尾往回铺开<br/>往回改 N 个 token 大约只重读 N"]
+    A --> A1["实测 65 万 token 压缩：<br/>复用 10,137 + 重读 642,391 = 614 秒"]
+    B --> B1["实测 39 万 token 压缩：<br/>复用 389,532 + 重读 149 = 10 秒"]
+```
 
 ### 单卡与双卡：为什么需要一个补丁
 

@@ -49,18 +49,39 @@ English | [中文](README.zh-CN.md)
 
 ## How it works
 
+What happens to one request:
+
+```mermaid
+flowchart TD
+    C["Client (agent harness, script, other tool)<br/>OpenAI-compatible request, optional session id"] --> K["kvslot-proxy :8000<br/>key = model fingerprint + session id or stable prefix"]
+    K --> H{"Same key as the<br/>current hot slot?"}
+    H -->|"yes (hot hit)"| F["Forward to the engine :8081"]
+    H -->|"no"| S["Save the hot slot to WARM (switch)"]
+    S --> W{"Exact key or ≥65% prefix<br/>match in WARM?"}
+    W -->|"yes"| R["Restore that slot into the engine"]
+    W -->|"no"| D{"Matching slot in COLD (SSD)?"}
+    D -->|"yes"| P["Copy it back to WARM, then restore"]
+    D -->|"no"| CS["Cold start: the engine prefills the whole prompt"]
+    P --> R
+    R --> F
+    CS --> F
+    F --> O["Stream the answer back"]
 ```
-clients (agent harness, scripts, other tools)
-   │  OpenAI-compatible HTTP, optional session id
-   ▼
-kvslot-proxy :8000
-   │  key = model fingerprint + session id (or stable prefix)
-   │  hot hit ────────────────────────────────► forward
-   │  miss ─► save hot (switch) ─► restore best warm/cold slot ─► forward
-   ▼
-Strata / llama-server :8081     one live session + session save/restore API
-   ├── /dev/shm/kvslots    WARM (RAM, tmpfs)
-   └── ~/models/slots-ssd  COLD (SSD)
+
+How a slot moves between the three tiers:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "HOT · live session in VRAM" as HOT
+    state "WARM · /dev/shm (RAM)" as WARM
+    state "COLD · SSD" as COLD
+
+    HOT --> WARM: idle 120 s / another session arrives / presave
+    WARM --> HOT: restored by the next matching request
+    WARM --> COLD: archive at stop / WARM budget exceeded (LRU)
+    COLD --> WARM: copied back on restore (promote)
+    COLD --> [*]: TTL expired or LRU eviction
 ```
 
 The key for a request is the model fingerprint plus an explicit session id (`session` /
@@ -120,6 +141,50 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 5. Call `POST /v1/slots/archive` before stopping the engine or shutting down
    (`examples/stop-hook.sh` is a minimal example).
 
+## Compatibility and what it takes to reproduce it
+
+**The proxy itself: very light.** One Python file, Python 3.8+, standard library only — no pip
+installs, no subprocesses, no external commands. Its only OS assumptions are in the warm tier
+and the budgets: warm slots default to `/dev/shm` (Linux tmpfs, cleared on reboot); available
+memory is read from `/proc/meminfo` (if unreadable, only the static budget applies); free disk
+space falls back to the cold-tier cap. So it is not tied to one machine — but on systems without
+`/dev/shm` or `/proc/meminfo` (macOS / Windows) you have to point the warm directory at a normal
+folder and lose the memory headroom guard; not tested there.
+
+**The engine side is where the requirements are.**
+
+| Item | Status |
+|---|---|
+| Engine version | Built and tested only on Strata 0.2.31 (engine 0.1.74), Linux, CUDA. Session save/restore is the engine's own feature; the proxy only calls its HTTP API. |
+| Two-GPU layer split | Saving/restoring sessions under layer split on our box relies on an engine change of ours from 12-20 (session file format v2, per-stage images); stock Strata may not save/restore cleanly under `--layer-split`. |
+| Single ↔ two-GPU restores | Needs `patches/0001-cross-topology-session-reshape.patch` (made against 0.2.31 sources; newer versions may need a rebase). |
+| Cross-slot reuse | Checkpoint-based; a saved slot carries one checkpoint (see "Pitfalls"). |
+| Rejected presets | `args` containing `--batch` / `--parallel` / `--slots` (parallel/batch slots), no `slot_save_path`, or a model name starting with `hy4-flash`. |
+| `llama-server` | Legacy path only (one hot slot + manual save/restore + cold LRU); the three tiers are not wired to it. |
+
+**Local conventions to edit for your setup** (all in `kvslot_proxy.py`, small changes):
+
+- `PRESET_CFG`: preset name → config file (relative to `KV_MODELS_DIR`); defaults are the Qwen
+  presets (`strata-qwen4/strata.json`, etc.). Change this table for your model or names.
+- `KV_PRESET_FILE` (default `~/models/.model`): holds the current preset name; falls back to
+  `qwen4` if missing. If your switching script does not write it, set the env var or the default.
+- Only a few fields are read from the preset JSON: `args` (parallel flags, model name),
+  `slot_save_path`, `api_key`, `model_name`. If you don't use a Strata-style `strata.json`, a
+  file with the same shape is enough.
+- Engine log: the proxy scans `<config dir>/logs/serve-8081.log` for the trailing
+  `slot save/restore on: <dir>` line, because the directory the engine actually uses may differ
+  from the one in the config. The log filename is hard-coded; if your launcher names it
+  differently, edit `_engine_logged_slot_dir()` or make sure `slot_save_path` in the config is
+  the real path.
+- To skip auto-detection entirely: set `UPSTREAM_KIND=strata` and `UPSTREAM_PORT=...` yourself.
+
+**Bottom line:** the proxy is easy to move; what is harder to move is the engine build (Strata
+0.2.31 plus our two-GPU engine changes) and the directory/naming conventions above. On a new
+machine: bring the same Strata build (or any build that can save/restore sessions), write a
+preset JSON with the same fields, edit `PRESET_CFG` / `KV_PRESET_FILE` / the log path, and it
+runs. Single-GPU on an untouched upstream Strata should also work in principle (session
+save/restore is built in), but we have not measured that combination.
+
 ## Pitfalls and technical notes
 
 ### Restore is checkpoint-based, not token-based
@@ -151,6 +216,15 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   +2.1 GB); host memory and copies only — no effect on model throughput.
 - A compaction pass that lands on a live checkpoint (390K case) reused 389,532 tokens and
   re-read 149 (10 s).
+
+```mermaid
+flowchart TB
+    Q["A request that rewrites the last N tokens<br/>(a compaction pass): where can it resume?"]
+    Q --> A["Default --prompt-cache 6, LRU eviction<br/>mid-session checkpoints are evicted and the request<br/>ends before the survivors → falls back to the root"]
+    Q --> B["--prompt-cache 24 --prompt-cache-spread<br/>checkpoints are packed back from the session end<br/>rewinding N tokens re-reads about N"]
+    A --> A1["Measured, 650K compaction:<br/>10,137 reused + 642,391 re-read = 614 s"]
+    B --> B1["Measured, 390K compaction:<br/>389,532 reused + 149 re-read = 10 s"]
+```
 
 ### Single GPU vs two-GPU layer split
 
