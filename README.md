@@ -234,6 +234,23 @@ Not a benchmark — measurements on Ubuntu, 2× V100 16GB, X99, 125 GB DDR3, Str
 | Warm tier capacity | 40 GiB budget on a 125 GB box — dozens of long-context slots in `/dev/shm` |
 | llama.cpp legacy path (CPU, 0.5B, isolated test) | cold start 2.68 s → restore 0.07 s, hot hit 0.05 s (1496 / 1497 tokens cached) |
 
+#### Where the gain shows up
+
+The proxy does not replace the engine's own prompt cache: with `--prompt-cache 24 --prompt-cache-spread` the engine already reuses checkpoints for up to 24 live sessions in host RAM. The measurements below separate the two cases. All numbers are from the same machine (2× V100 16GB, single slot, FP16 KV) with append-only conversation history, so prompts really share prefixes.
+
+| Scenario | Result |
+|---|---|
+| Parked session, ~7.5K tokens: cold prefill → returning via warm slot | 4.4 s → 0.43 s whole request; immediate repeat (hot hit) 0.15 s |
+| 28 sessions × 2 rounds, ≈4.1K tokens each — direct engine 8081 | round 1 74.6 s; round 2 96.6 s, 28/28 full prefills (working set exceeds the 24 in-memory checkpoints) |
+| Same workload through proxy 8000 | round 1 85.0 s (+≈0.37 s/request switching save); round 2 18.9 s, 0/28 full prefills (cached ≈4081 of 4104 tokens); total 171.2 s → 103.9 s (1.65×), round 2 = 5.1× |
+| 3 sessions × 3 rounds, ≈2.3K tokens (fits in the engine cache) | direct engine rounds 2–3: 0.24–0.37 s/request; via proxy 0.56–0.86 s/request (+≈0.3 s/request for save/restore) |
+
+So the gain is specific, not universal: resuming a conversation that is not among the engine's live checkpoints (working set larger than `--prompt-cache`, engine/proxy restart, or a slot archived to SSD) drops from a full prefill of ~4–6 s to a restore of 0.4–0.7 s, roughly an order of magnitude. When the active set fits in the engine's own cache, the engine already serves the hit and the proxy only adds ≈0.3 s per switch.
+
+#### Why not parallel streams (concurrency contrast)
+
+True concurrency was tried as batch slots (`patches/0002`, `"parallel": 2`, `--batch-mtp`): on these two V100 16GB cards, two concurrent requests reached 97–114 tok/s combined, below the 127–133 tok/s of one request on the default single slot, with cold prefill falling from 1358–1587 to 745–796 tok/s and ≈48 GB more host RAM (section 6). Because parallel streams did not raise total throughput on this hardware, this repository keeps one full-speed session and swaps KV slots instead of running several slower batch slots. This is a trade-off observed with our patch on this machine, not a claim that batching cannot be improved: the batch path is experimental and likely still has optimization room in scheduling and window handling — we have not separated the cost of our patch/proxy from that of the engine's batch scheduler.
+
 ### Compatibility
 
 | Item | Status |
@@ -257,7 +274,7 @@ Not a benchmark — measurements on Ubuntu, 2× V100 16GB, X99, 125 GB DDR3, Str
 
 ### Batch (parallel) slots — experimental, not default (2026-12-21)
 
-We tried `"parallel": 2` on two V100 16GB cards (`--batch-mtp --batch-groups 1`) with one hot session per slot (`patches/0002`, `id_slot`). Correctness worked: two 300-token generations ran at once in 6.9 s total, a third request queued ≈5.5 s, an evicted slot saved to warm (≈0.4 s) and restored with `cache_n 914` (162 ms prefill), and slot files stayed interchangeable with the single-slot layout. Throughput did not meet expectations: single-request decode ≈70–78 tok/s (vs ≈127–133 single-slot), two concurrent requests ≈97–114 tok/s total, cold 15.6K prefill ≈745–796 tok/s (vs ≈1358–1587), host RAM +~48 GB. We have not established whether this is our patch/proxy handling or the engine batch scheduler's own per-window cost; engine logs suggest the latter is at least part of it. The proxy keeps per-slot save/restore support, but the default remains a single slot. Full numbers and candidate causes: [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md).
+We tried `"parallel": 2` on two V100 16GB cards (`--batch-mtp --batch-groups 1`) with one hot session per slot (`patches/0002`, `id_slot`). Correctness worked: two 300-token generations ran at once in 6.9 s total, a third request queued ≈5.5 s, an evicted slot saved to warm (≈0.4 s) and restored with `cache_n 914` (162 ms prefill), and slot files stayed interchangeable with the single-slot layout. Throughput did not meet expectations: single-request decode ≈70–78 tok/s (vs ≈127–133 single-slot), two concurrent requests ≈97–114 tok/s total, cold 15.6K prefill ≈745–796 tok/s (vs ≈1358–1587), host RAM +~48 GB. We have not established whether this is our patch/proxy handling or the engine batch scheduler's own per-window cost; engine logs suggest the latter is at least part of it. The proxy keeps per-slot save/restore support, but the default remains a single slot. On this hardware two concurrent streams together (97–114 tok/s) did not exceed one single-slot stream (127–133 tok/s); whether that is inherent to the batch path or still tunable is not settled. Full numbers and candidate causes: [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md).
 
 ### llama.cpp legacy path (2026-12-21)
 
