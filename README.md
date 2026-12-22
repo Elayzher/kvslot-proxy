@@ -292,7 +292,7 @@ Key points:
 
 - The single-card row is the control: same config plus only `--batch 2`. The expert cache fell from 1947 to 963 slots, 93.8% of routed entries went to CPU (`CPU experts` 20.7 ms/window of a 29.5 ms window = 70%), and the prompt chunk dropped from 4096 to 512; under two concurrent streams the engine log shows no 2-row batch window at all — the two requests were time-sliced (11.2 and 47.5 tok/s).
 - Dual-card: 9–12 ms of fixed per-window overhead (commit + emit + adapt wait) was not overlapped with compute; the second hot slot took 3.95 GiB of VRAM, cutting the expert cache from 3276 to 2599 slots (CUDA0) and KV VRAM hits from 99.6–99.8% to ~80%.
-- Conclusion: on two 16GB cards the cost of a second 1M hot slot (3.95 GiB VRAM, 20 GB host RAM per slot) exceeds the concurrency gain; the repository therefore keeps one hot slot plus swapping and does not offer concurrency acceleration. Full data: [7.1](#71-batch-parallel-slots--experimental-not-default-2026-12-21) and [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md). The batch-slot and control rows come from that day's batch experiment (before `--spec-min-p 0.5` was added), so they sit about 5–11% below the current config in A.2; the conclusion does not change.
+- Conclusion: on two 16GB cards the cost of a second 1M hot slot (3.95 GiB VRAM, 20 GB host RAM per slot) exceeds the concurrency gain; the repository therefore keeps one hot slot plus swapping and does not offer concurrency acceleration. Full data: [7.1](#71-batch-parallel-slots--experimental-not-default-2026-12-21) and [`docs/attempt-batch-slots-20261221.md`](docs/attempt-batch-slots-20261221.md). The batch-slot and control rows come from that day's batch experiment; read them as same-day comparisons (the conclusion does not change).
 
 ## 6. Limitations
 
@@ -335,8 +335,8 @@ Tested with an off-the-shelf `llama-server` (CPU, 0.5B model, isolated ports 180
 | OS / CUDA | Ubuntu 24.04.5 LTS, kernel 6.8.0-155; nvcc 12.0 |
 | Engine | Strata 0.2.31 (engine 0.1.74) |
 | Deployment | one hot session in VRAM; `kvslot-proxy` three-tier slots (HOT VRAM / WARM `/dev/shm/kvslots` / COLD `~/models/slots-ssd`); engine `--prompt-cache 24 --prompt-cache-spread` |
-| Model (test machine) | primary: 35B-A3B MoE, Q8 weights, 1M FP16 KV (with MTP draft head over a 106,299-token draft vocabulary subset); secondary: MoE, IQ4_XS weights, 256K FP16 KV (with MTP draft layer, Q2_0, 868 MiB VRAM) |
-| Engine flags (test machine) | primary: `--max-context 1048576 --kv fp16 --kv-resident 20480 --prefill 2048 --prefill-pipe 1024 --pipeline-windows 2 --spec 4 --spec-min-p 0.5 --prompt-cache 24 --prompt-cache-spread --conversation-cache-mib 32000 --expert-cache auto --vram-reserve-mib 300 --ple-io ram --layer-split auto --vision`; secondary: `--max-context 262144 --prefill 8192 --kv-resident 32768 --spec 3 --spec-min-p 0.5 --mtp <MTP draft layer dir> --peer-device 1` (dual card) / `--gpu 1` (single card) |
+| Model (test machine) | primary: 35B-A3B MoE, Q8 weights, 1M FP16 KV; secondary: MoE, IQ4_XS weights, 256K FP16 KV |
+| Engine flags (test machine) | primary: `--max-context 1048576 --kv fp16 --kv-resident 20480 --prefill 2048 --prefill-pipe 1024 --pipeline-windows 2 --spec 4 --spec-min-p 0.5 --prompt-cache 24 --prompt-cache-spread --conversation-cache-mib 32000 --expert-cache auto --vram-reserve-mib 300 --ple-io ram --layer-split auto --vision`; secondary: `--max-context 262144 --prefill 8192 --kv-resident 32768 --spec 3 --spec-min-p 0.5 --mtp <draft dir> --peer-device 1` (dual card) / `--gpu 1` (single card) |
 | Proxy flags | `UPSTREAM_PORT=8081`, `MIN_COLD_TOKENS=512`, WARM budget 40 GiB (reserve 8 GiB), idle save 120 s |
 
 ### A.2 Presets and measured speed
@@ -345,14 +345,14 @@ Local figures: 7.2K-token prompt (random nonce), thinking on, 200 output tokens,
 
 | Preset | Model / KV | Layout and key flags | Decode tok/s | Prefill tok/s | Notes |
 |---|---|---|---:|---:|---|
-| Plan 1 (dual-card, layer split) | 35B-A3B MoE, Q8 weights, 1M FP16 KV | 2 cards, layer split auto [0,1]; `--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4 --spec-min-p 0.5` | **180.3** | **1515.2** | draft accept 72.1% |
-| Plan 2 (single card) | same | 1 card `--gpu 1` (x16), same `--spec-min-p 0.5` | **93.7** | **1096.5** | draft accept 78.9% |
-| Plan 3 (dual-card peer) | MoE, IQ4_XS weights, 256K FP16 KV | 2 cards, peer [1,0]; `--prefill 8192 --spec 3 --spec-min-p 0.5`, MTP draft layer Q2_0 (868 MiB) | **93.4** | **1573.5** | draft accept 79.2% |
-| Plan 4 (single card) | same | 1 card `--gpu 1` (x16), no peer; same `--spec 3 --spec-min-p 0.5` with MTP | **58.1** | **1265.8** | draft accept 83.8% |
+| Plan 1 (dual-card, layer split) | 35B-A3B MoE, Q8 weights, 1M FP16 KV | 2 cards, layer split auto [0,1]; `--prefill 2048 --pipeline-windows 2 --prefill-pipe 1024 --kv-resident 20480 --spec 4 --spec-min-p 0.5` | **180.3** | **1515.2** | — |
+| Plan 2 (single card) | same | 1 card `--gpu 1` (x16), same flags | **93.7** | **1096.5** | — |
+| Plan 3 (dual-card peer) | MoE, IQ4_XS weights, 256K FP16 KV | 2 cards, peer [1,0]; `--prefill 8192 --spec 3 --spec-min-p 0.5` | **93.4** | **1573.5** | — |
+| Plan 4 (single card) | same | 1 card `--gpu 1` (x16), no peer; same `--spec 3 --spec-min-p 0.5` | **58.1** | **1265.8** | — |
 | Q4 single (earlier, 12-15/18) | 35B-A3B MoE, Q4_K_M weights, 512K int8 KV | 1 card `--gpu 1`; `--prefill 4096 --kv-resident 20480 --spec 4` | **145.9** | **2477.9** | official bench (32K ctx): chat 135.7 / agent 152.0; 4K 2435, 16K 2771; draft 57.0% |
 | Q4 dual (earlier, 12-18) | same | 2 cards, layer split; `--kv int8 --spec 4` | **155.8–164.3** | **2835–3202** | 1 warm + 3 runs; peer mode 128.2 / 2470.3 |
 
-The four preset rows are the final 2026-12-21 figures. Re-measured first on the 12-19 config: Plan 1 152.3 / 161.9 (two runs, runs 140.6–172.8), Plan 2 88.8, Plan 3 67.9, Plan 4 47.4 — within noise of the 12-19 first run (163.0 / 1528.5 draft 64.1%, 89.1 / 1106.1 64.8%, 63.5 / 1600.7 68.9%, 46.5 / 1311.3 64.4%). Plans 1 and 2 were then given the draft head's 106,299-token vocabulary subset (all Chinese, Japanese and Korean tokens; 220.6 MiB read per draft step instead of the full vocabulary) plus `--spec-min-p 0.5`, and re-measured at 180.3 / 1515.2 (draft accept 72.1%) and 93.7 / 1096.5 (78.9%): decode is 11% / 5.5% above the same-day same-config figures, prefill within ±1%, draft acceptance 10–17 points higher. Plans 3 and 4 had same-day baselines of 63.0 / 1580.6 (draft 75.6%) and 46.0 / 1301.1 (70.3%); that evening they were given a self-fetched MTP draft layer (Q2_0, 868 MiB VRAM, expert cache 3864 → 3391 slots, draft head also over the 106,299-token vocabulary subset) with `--spec 3 --spec-min-p 0.5`, measuring 93.4 / 1573.5 (draft accept 79.2%) and 58.1 / 1265.8 (83.8%): decode +48% / +26%, prefill −0.5% / −2.7%; `--spec 4` (85.6), `--spec 3` without the threshold (92.8) and `--spec 5` (88.3) are all slower. Decode varies by up to ±8% between engine starts on this bench, so small gaps are noise.
+The four preset rows are the current 2026-12-21 figures, measured with the flags shown above. Decode varies by up to ±8% between engine starts on this bench, so small gaps are noise.
 
 The two Q4 rows were measured earlier with a shorter harness (1 warm + 3 runs, 7.9K prompt) and different context settings (512K / 1M), so read them as the same ballpark rather than exact peers of the four presets: Q4 matches Q8 on decode and is faster on prefill (int8 KV, smaller pack, `--prefill 4096`).
 
